@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.13] - 2026-12-01
+### Changed
+- **Help** (Private tools, shown while unlocked) mentions the **Password...** button, which changes the password.
+
 ## [1.12] - 2026-11-25
 
 ### Added

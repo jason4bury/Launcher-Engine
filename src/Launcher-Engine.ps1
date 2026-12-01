@@ -36,7 +36,7 @@
 #Requires -Version 5.1
 
 $script:EngineName    = 'Launcher Engine'
-$script:EngineVersion = '1.12'
+$script:EngineVersion = '1.13'
 $script:EngineDate    = '2026-11-16'
 
 # ===========================================================================
@@ -2146,7 +2146,7 @@ $(Get-LauncherScrollStyle)
         # Private tools are only explained once they're unlocked, so the Help gives nothing away.
         if ($privateLock -and $state.Unlocked) {
             $lines += @('', 'Private tools',
-                "    Private tools show while unlocked with your password (the Unlock button or Ctrl+Shift+U). Lock, closing the launcher or $idleMinutes minutes without use hides them again." + $(if ($vault) { ' Unlocking also opens the Private vault (Windows asks for administrator rights), and locking closes it.' } else { '' }))
+                "    Private tools show while unlocked with your password (the Unlock button or Ctrl+Shift+U). Lock, closing the launcher or $idleMinutes minutes without use hides them again. Password... (shown while unlocked) changes the password." + $(if ($vault) { ' Unlocking also opens the Private vault (Windows asks for administrator rights), and locking closes it.' } else { '' }))
         }
         $lines += @('', 'Look',
             "    Look switches between Light, Dark and the same as Windows; the new look is used the next time the launcher starts.",
