@@ -641,37 +641,56 @@ function Set-LauncherUrlPort {
     return $b.Uri.AbsoluteUri
 }
 
+function Get-LauncherComposeFile {
+    # A compose file, or the compose files in a folder (compose.yaml, docker-compose.yml and twins).
+    param([string]$Path)
+    if (-not $Path) { return @() }
+    $p = [Environment]::ExpandEnvironmentVariables($Path)
+    if (Test-Path -LiteralPath $p -PathType Container) {
+        return @(foreach ($n in 'compose.yaml', 'compose.yml', 'docker-compose.yml', 'docker-compose.yaml') {
+            $c = Join-Path $p $n; if (Test-Path -LiteralPath $c -PathType Leaf) { (Resolve-Path -LiteralPath $c).ProviderPath }
+        })
+    }
+    if (Test-Path -LiteralPath $p -PathType Leaf) { return @((Resolve-Path -LiteralPath $p).ProviderPath) }
+    return @()
+}
+
+function Read-LauncherComposeService {
+    <# The services in a compose file's top-level "services:" block, each with
+       its name and image (or '' for one built from source). Commented lines
+       and keys nested deeper than a service's own keys are skipped. #>
+    param([Parameter(Mandatory)][string]$File)
+    try { $lines = Get-Content -LiteralPath $File -Encoding UTF8 -ErrorAction Stop } catch { return @() }
+    $list = New-Object System.Collections.Generic.List[object]
+    $inServices = $false; $indent = -1; $current = $null; $propIndent = -1
+    foreach ($line in $lines) {
+        if ($line -match '^\s*(#|$)') { continue }
+        if ($line -match '^\S') { $inServices = ($line -match '^services:\s*(#.*)?$'); $indent = -1; $current = $null; continue }
+        if (-not $inServices) { continue }
+        $lead = $line.Length - $line.TrimStart().Length
+        if ($indent -lt 0 -and $line -match '^\s+[\w.-]+:\s*(#.*)?$') { $indent = $lead }
+        if ($lead -eq $indent -and $line -match '^\s+([\w.-]+):\s*(#.*)?$') {
+            $current = [pscustomobject]@{ Service = $Matches[1]; Image = '' }
+            $list.Add($current); $propIndent = -1; continue
+        }
+        if ($current -and $lead -gt $indent -and $propIndent -lt 0) { $propIndent = $lead }   # the service's own keys
+        if ($current -and $lead -eq $propIndent -and $line -match '^\s+image:\s*(\S+)') { $current.Image = $Matches[1] }
+    }
+    return $list.ToArray()
+}
+
 function Find-LauncherComposeService {
     <# Looks through compose files for the service that runs $Image, so an app
        with no container yet can be started with `docker compose up -d <service>`.
-       $Paths are compose files, or folders holding docker-compose.yml /
-       compose.yaml (and the .yml/.yaml twins). Reads only the top-level
-       "services:" block: each service's name and its image line; commented
-       lines are skipped. Returns @{ File; Folder; Service } or $null. #>
+       $Paths are compose files or folders holding them. Returns
+       @{ File; Folder; Service } or $null. #>
     param([Parameter(Mandatory)][string]$Image, [string[]]$Paths)
     $want = ConvertTo-LauncherImageName $Image
-    foreach ($p in @($Paths | Where-Object { $_ })) {
-        $p = [Environment]::ExpandEnvironmentVariables([string]$p)
-        $files = if (Test-Path -LiteralPath $p -PathType Container) {
-            foreach ($n in 'compose.yaml', 'compose.yml', 'docker-compose.yml', 'docker-compose.yaml') {
-                $c = Join-Path $p $n; if (Test-Path -LiteralPath $c -PathType Leaf) { $c }
-            }
-        } elseif (Test-Path -LiteralPath $p -PathType Leaf) { $p }
-        foreach ($file in @($files)) {
-            try { $lines = Get-Content -LiteralPath $file -Encoding UTF8 -ErrorAction Stop } catch { continue }
-            $inServices = $false; $indent = -1; $service = $null; $propIndent = -1
-            foreach ($line in $lines) {
-                if ($line -match '^\s*(#|$)') { continue }
-                if ($line -match '^\S') { $inServices = ($line -match '^services:\s*(#.*)?$'); $indent = -1; $service = $null; $propIndent = -1; continue }
-                if (-not $inServices) { continue }
-                $lead = $line.Length - $line.TrimStart().Length
-                if ($indent -lt 0 -and $line -match '^\s+[\w.-]+:\s*(#.*)?$') { $indent = $lead }
-                if ($lead -eq $indent -and $line -match '^\s+([\w.-]+):\s*(#.*)?$') { $service = $Matches[1]; $propIndent = -1; continue }
-                if ($service -and $lead -gt $indent -and $propIndent -lt 0) { $propIndent = $lead }   # the service's own keys
-                if ($service -and $lead -eq $propIndent -and $line -match '^\s+image:\s*(\S+)') {
-                    if ((ConvertTo-LauncherImageName $Matches[1]) -eq $want) {
-                        return @{ File = (Resolve-Path -LiteralPath $file).ProviderPath; Folder = (Split-Path -Parent (Resolve-Path -LiteralPath $file).ProviderPath); Service = $service }
-                    }
+    foreach ($p in @($Paths)) {
+        foreach ($file in (Get-LauncherComposeFile $p)) {
+            foreach ($s in (Read-LauncherComposeService -File $file)) {
+                if ($s.Image -and (ConvertTo-LauncherImageName $s.Image) -eq $want) {
+                    return @{ File = $file; Folder = (Split-Path -Parent $file); Service = $s.Service }
                 }
             }
         }
@@ -1317,6 +1336,102 @@ $(Get-LauncherScrollStyle)
     return $out.Value
 }
 
+function Show-LauncherComposeDialog {
+    <# The Compose folders window: the folders (or files) whose compose files
+       the launcher may use to start a web app that has no container yet. Add
+       folder... and Remove folder edit the list, each row says what's there,
+       and Save returns the new list ($null if cancelled). #>
+    param(
+        [System.Windows.Window]$Owner,
+        [string[]]$Folders,
+        [string]$Accent = '#252D63',
+        [string]$AccentText = '#FFFFFF'
+    )
+    $dlgXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Compose folders" Width="620" SizeToContent="Height"
+        ResizeMode="NoResize" WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" Background="#F3F4F7" Foreground="#1F2430">
+  <Window.Resources>
+$(Get-LauncherDialogStyles -Accent $Accent -AccentText $AccentText)
+$(Get-LauncherScrollStyle)
+  </Window.Resources>
+  <StackPanel Margin="18,16,18,14">
+    <TextBlock TextWrapping="Wrap" Margin="0,0,0,10"
+               Text="Folders that hold your Docker compose files. When a web app has no container yet, Start it looks here for the service that uses the app's image and runs docker compose up for that service only. Apps that already have a container don't need this."/>
+    <Border CornerRadius="6" BorderThickness="1" BorderBrush="#C9CDD8" Background="#FFFFFF" Padding="2">
+      <ListBox x:Name="FolderList" Height="170" BorderThickness="0" Background="#FFFFFF" Foreground="#1F2430"
+               ScrollViewer.HorizontalScrollBarVisibility="Disabled"/>
+    </Border>
+    <TextBlock x:Name="EmptyNote" Text="No folders yet. Press Add folder... to choose one." Foreground="#5A6072" Margin="4,6,0,0"/>
+    <DockPanel Margin="0,14,0,0" LastChildFill="False">
+      <Button x:Name="AddButton" DockPanel.Dock="Left" Style="{StaticResource DialogCancel}" Content="Add folder..." Margin="0,0,8,0"/>
+      <Button x:Name="RemoveButton" DockPanel.Dock="Left" Style="{StaticResource DialogCancel}" Content="Remove folder" IsEnabled="False"/>
+      <Button x:Name="CancelButton" DockPanel.Dock="Right" Style="{StaticResource DialogCancel}" Content="Cancel" IsCancel="True"/>
+      <Button x:Name="SaveButton" DockPanel.Dock="Right" Style="{StaticResource DialogOk}" Content="Save" Margin="0,0,8,0" IsDefault="True"/>
+    </DockPanel>
+  </StackPanel>
+</Window>
+"@
+    $dlg = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader ([xml](Convert-LauncherColour $dlgXaml))))
+    $dlg.Add_SourceInitialized({ Set-LauncherTitleBar $this })
+    if ($Owner -and $Owner.IsVisible) { $dlg.Owner = $Owner; $dlg.Icon = $Owner.Icon }
+    else { $dlg.WindowStartupLocation = 'CenterScreen' }
+    $list = $dlg.FindName('FolderList'); $remove = $dlg.FindName('RemoveButton'); $empty = $dlg.FindName('EmptyNote')
+    $converter = New-Object Windows.Media.BrushConverter
+    $muted = $converter.ConvertFromString((Convert-LauncherColour '#5A6072'))
+    $items = New-Object System.Collections.Generic.List[string]
+    foreach ($x in @($Folders | Where-Object { $_ })) { $items.Add([string]$x) }
+
+    $describe = {
+        param([string]$Path)
+        $files = @(Get-LauncherComposeFile $Path)
+        if (-not $files.Count) {
+            if (Test-Path -LiteralPath ([Environment]::ExpandEnvironmentVariables($Path))) { return 'No compose file here (docker-compose.yml or compose.yaml).' }
+            return "This folder isn't there at the moment."
+        }
+        $names = @($files | ForEach-Object { Read-LauncherComposeService -File $_ } | ForEach-Object Service)
+        $shown = ($names | Select-Object -First 8) -join ', '
+        if ($names.Count -gt 8) { $shown += ", and $($names.Count - 8) more" }
+        return ('{0}: {1} service{2}{3}' -f (($files | ForEach-Object { Split-Path -Leaf $_ }) -join ', '), $names.Count, $(if ($names.Count -eq 1) { '' } else { 's' }), $(if ($shown) { " ($shown)" } else { '' }))
+    }
+    $fill = {
+        $list.Items.Clear()
+        foreach ($path in $items) {
+            $row = New-Object System.Windows.Controls.StackPanel
+            $row.Margin = New-Object System.Windows.Thickness 6, 4, 6, 4
+            $row.Tag = $path
+            $a = New-Object System.Windows.Controls.TextBlock; $a.Text = $path; $a.FontWeight = 'SemiBold'; $a.TextTrimming = 'CharacterEllipsis'
+            $b = New-Object System.Windows.Controls.TextBlock; $b.Text = (& $describe $path); $b.Foreground = $muted; $b.FontSize = 12; $b.TextWrapping = 'Wrap'
+            [void]$row.Children.Add($a); [void]$row.Children.Add($b)
+            [void]$list.Items.Add($row)
+        }
+        $empty.Visibility = if ($items.Count) { 'Collapsed' } else { 'Visible' }
+        $remove.IsEnabled = $false; $remove.Opacity = 0.5
+    }
+    & $fill
+    $list.Add_SelectionChanged({ $remove.IsEnabled = ($null -ne $list.SelectedItem); $remove.Opacity = if ($remove.IsEnabled) { 1 } else { 0.5 } })
+    $dlg.FindName('AddButton').Add_Click({
+        $pick = New-Object System.Windows.Forms.FolderBrowserDialog
+        $pick.Description = 'Choose a folder that holds a docker-compose.yml (or compose.yaml).'
+        $pick.ShowNewFolderButton = $false
+        if ($pick.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $path = $pick.SelectedPath.TrimEnd('\')
+            if (-not ($items | Where-Object { $_ -ieq $path })) { $items.Add($path) }
+            & $fill
+        }
+    })
+    $remove.Add_Click({
+        if ($list.SelectedItem) { [void]$items.Remove([string]$list.SelectedItem.Tag); & $fill }
+    })
+    $out = @{ Value = $null }
+    $dlg.FindName('SaveButton').Add_Click({ $out.Value = $items.ToArray(); $dlg.DialogResult = $true })
+    $null = $dlg.ShowDialog()
+    if ($null -eq $out.Value) { return $null }
+    return , $out.Value
+}
+
 function Start-Launcher {
     <#
     .SYNOPSIS
@@ -1565,6 +1680,8 @@ $(Get-LauncherScrollStyle)
         <StackPanel Grid.Column="2" Orientation="Horizontal">
           <Button x:Name="ViewButton" Style="{StaticResource QuietButton}" Margin="8,0,0,0" Content="View: Tiles"
                   ToolTip="Show the tools as tiles or as a compact list"/>
+          <Button x:Name="ComposeButton" Style="{StaticResource QuietButton}" Margin="8,0,0,0" Content="Compose folders..." Visibility="Collapsed"
+                  ToolTip="Folders with your Docker compose files, so Start it can start a web app that has no container yet"/>
           <Button x:Name="FolderButton" Style="{StaticResource QuietButton}" Margin="8,0,0,0" Content="Tools folder..."
                   ToolTip="Choose the folder the launcher looks in for tools"/>
           <Button x:Name="RefreshButton" Style="{StaticResource QuietButton}" Margin="8,0,0,0" Content="Refresh"
@@ -1597,7 +1714,7 @@ $(Get-LauncherScrollStyle)
     $window.Add_SourceInitialized({ Set-LauncherTitleBar $this })
     $ui = @{}
     foreach ($n in 'LogoPlate', 'LogoImage', 'TitleText', 'SubtitleText', 'PasswordButton', 'LockButton', 'LookButton', 'HelpButton', 'AboutButton', 'ExitButton', 'SearchBox', 'SearchHint', 'SearchClear',
-                   'ViewButton', 'FolderButton', 'RefreshButton', 'EmptyText', 'ToolPanel', 'StatusText', 'TabBar', 'TabPanel') {
+                   'ViewButton', 'ComposeButton', 'FolderButton', 'RefreshButton', 'EmptyText', 'ToolPanel', 'StatusText', 'TabBar', 'TabPanel') {
         $ui[$n] = $window.FindName($n)
     }
 
@@ -1713,7 +1830,7 @@ $(Get-LauncherScrollStyle)
                     & $setStatus "$($Tool.Name) has no container yet ($($svc.Service) in $($svc.File))."
                 } else {
                     $text = "There's no Docker container for $($Tool.Name) on this PC yet.`n`n" +
-                            "Start it with docker compose up -d in the folder with its compose file, then press Try again. To let the launcher start it for you, add that compose file to ComposeFiles in the launcher's settings.json."
+                            "Start it with docker compose up -d in the folder with its compose file, then press Try again. To let the launcher start it for you, add the folder that holds its compose file with Compose folders... at the top of the launcher."
                 }
             } else {
                 $text += "If it runs in Docker, start its container (or the PC or NAS it runs on), give it a moment, then press Try again."
@@ -2206,6 +2323,7 @@ $(Get-LauncherScrollStyle)
         $state.Roots = @(Resolve-LauncherRoots -LauncherProfile $p -LauncherHome $LauncherHome -Settings $settings)
         $privateRoots = @(Resolve-LauncherRoots -LauncherProfile $p -LauncherHome $LauncherHome -Key 'PrivateRoots')
         $state.Tools = @(Get-LauncherTools -LauncherProfile $p -Roots $state.Roots -PrivateRoots $privateRoots -IncludePrivate:($state.Unlocked) -UrlOverrides $settings['Urls'])
+        $ui.ComposeButton.Visibility = if (@($state.Tools | Where-Object { $_.Image }).Count) { 'Visible' } else { 'Collapsed' }
         $count = $state.Tools.Count
         $toolWord = if ($count -eq 1) { 'tool' } else { 'tools' }
         $sub = if ($subtitle) { "$subtitle  $dot  " } else { '' }
@@ -2354,6 +2472,13 @@ $(Get-LauncherScrollStyle)
             & $scan
         }
     })
+    $ui.ComposeButton.Add_Click({
+        $now = Show-LauncherComposeDialog -Owner $window -Folders @($settings['ComposeFiles']) -Accent $accent -AccentText $accentText
+        if ($null -eq $now) { return }
+        $settings['ComposeFiles'] = @($now)
+        Save-LauncherSettings -Path $settingsPath -Settings $settings
+        & $setStatus $(if (@($now).Count) { "Compose folders saved: $(@($now) -join '; ')." } else { 'No compose folders now.' })
+    })
     $ui.LockButton.Add_Click({ if ($state.Unlocked) { & $lock 'manual' } else { & $unlock } })
     & $showUnlocked $false
     $ui.PasswordButton.Add_Click({
@@ -2415,7 +2540,7 @@ $(Get-LauncherScrollStyle)
             '',
             'On each tile or row',
             "    Folder opens the tool's project folder; Readme, Help and GitHub open its README, guide and repo when it has them. The version and date are the newest build's.",
-            "    A web app is checked before the browser opens. If it isn't answering, the launcher says so (start its container, then Try again) instead of opening a page that can't be reached. A web app on this PC whose Docker image the launcher knows opens on the port its container uses, and a stopped container, or one listed in a compose file named in settings.json, can be started from that message (Start it).",
+            "    A web app is checked before the browser opens. If it isn't answering, the launcher says so (start its container, then Try again) instead of opening a page that can't be reached. A web app on this PC whose Docker image the launcher knows opens on the port its container uses, and a stopped container, or an app in one of your Compose folders... with no container yet, can be started from that message (Start it).",
             '',
             'The tools folder',
             "    Tools folder... chooses where the launcher looks; Refresh (F5) looks again after you add or build a tool."

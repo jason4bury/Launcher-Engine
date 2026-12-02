@@ -12,6 +12,8 @@ All notable changes to this project are documented here. The format follows
   folders) on this PC. When a web app has no Docker container at all, the *isn't running* message finds the service
   that uses its image in those files and offers **Start it**, which runs `docker compose up -d <service>` from the
   file's folder (so its `.env` is read), waits for the app to answer and opens it.
+- **Compose folders...** in the toolbar (shown when a tool has an `Image`) edits that list: Add folder, Remove folder,
+  and each row shows the compose file it found and its services, or that the folder isn't there.
 - Without a matching compose file, the message says there's no container yet and how to start it.
 
 ## [1.15] - 2026-12-02
