@@ -224,6 +224,13 @@ try {
     Assert-Equal (Get-LauncherContainerUrl 'http://localhost:3000/' $hit[1]) 'http://localhost:3000/' 'a stopped container leaves the address alone'
     Assert-Equal (Test-LauncherLocalUrl 'http://localhost:3000') $true 'localhost is this PC'
     Assert-Equal (Test-LauncherLocalUrl 'http://192.168.1.20:3060') $false 'a NAS address is not this PC'
+    Assert-Equal (ConvertTo-LauncherImageName 'someone/web-thing:${WEB_THING_TAG:-latest}') 'someone/web-thing' 'a Compose ${...} tag is dropped'
+    $composeDir = Join-Path $root 'Compose'
+    New-TestFile (Join-Path $composeDir 'docker-compose.yml') ("name: test`nservices:`n# ====`n#  old-thing:`n#    image: someone/web-thing`n  db:`n    image: postgres:16`n    environment:`n      image: someone/web-thing`n  web-thing:`n    image: `"someone/web-thing:latest`"   # the app`n    ports:`n      - 8099:3000`nvolumes:`n  data:`n")
+    $svc = Find-LauncherComposeService -Image 'someone/web-thing' -Paths @((Join-Path $root 'nowhere'), $composeDir)
+    Assert-Equal $svc.Service 'web-thing' 'service found in a compose folder, commented and nested lines skipped'
+    Assert-Equal $svc.Folder $composeDir 'compose runs from the file''s folder (for its .env)'
+    Assert-Equal (Find-LauncherComposeService -Image 'someone/other' -Paths @($composeDir)) '' 'no service for another image'
     $tdImg = Get-LauncherTool -ProjectPath $d -ProfileEntry ('{ "Url": "http://localhost:3000", "Image": "someone/web-thing" }' | ConvertFrom-Json)
     Assert-Equal $tdImg.Image 'someone/web-thing' 'Image read from the profile'
 

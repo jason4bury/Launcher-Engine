@@ -36,7 +36,7 @@
 #Requires -Version 5.1
 
 $script:EngineName    = 'Launcher Engine'
-$script:EngineVersion = '1.15'
+$script:EngineVersion = '1.16'
 $script:EngineDate    = '2026-11-16'
 
 # ===========================================================================
@@ -557,7 +557,7 @@ function Invoke-LauncherDocker {
     <# Runs the docker command line, hidden, and gives back what it printed:
        @{ Ok; Lines; Error }. Ok is $false when docker isn't installed, fails
        (Docker Desktop not running, say) or takes longer than $TimeoutMs. #>
-    param([Parameter(Mandatory)][string[]]$Arguments, [int]$TimeoutMs = 5000)
+    param([Parameter(Mandatory)][string[]]$Arguments, [int]$TimeoutMs = 5000, [string]$WorkingDirectory)
     $result = @{ Ok = $false; Lines = @(); Error = '' }
     $docker = Get-Command 'docker.exe', 'docker' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $docker) { $result.Error = 'Docker is not installed on this PC.'; return $result }
@@ -566,6 +566,7 @@ function Invoke-LauncherDocker {
     $psi.Arguments = ($Arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
+    if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }   # Compose reads the .env beside the file
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     try {
@@ -589,7 +590,8 @@ function Invoke-LauncherDocker {
 function ConvertTo-LauncherImageName {
     # "docker.io/library/nginx:1.27" and "nginx" both become "nginx"; the tag and digest go.
     param([string]$Image)
-    $i = $Image.Trim().ToLowerInvariant() -replace '@sha256:.*$', ''
+    # A Compose tag such as ${APP_TAG:-latest} goes first, so its ':' isn't taken for the tag's.
+    $i = ($Image.Trim().Trim('"', "'") -replace '\$\{[^}]*\}', '').ToLowerInvariant() -replace '@sha256:.*$', '' -replace ':$', ''
     $slash = $i.LastIndexOf('/')
     $colon = $i.LastIndexOf(':')
     if ($colon -gt $slash) { $i = $i.Substring(0, $colon) }
@@ -637,6 +639,44 @@ function Set-LauncherUrlPort {
     $b = New-Object System.UriBuilder $Url
     $b.Port = $Port
     return $b.Uri.AbsoluteUri
+}
+
+function Find-LauncherComposeService {
+    <# Looks through compose files for the service that runs $Image, so an app
+       with no container yet can be started with `docker compose up -d <service>`.
+       $Paths are compose files, or folders holding docker-compose.yml /
+       compose.yaml (and the .yml/.yaml twins). Reads only the top-level
+       "services:" block: each service's name and its image line; commented
+       lines are skipped. Returns @{ File; Folder; Service } or $null. #>
+    param([Parameter(Mandatory)][string]$Image, [string[]]$Paths)
+    $want = ConvertTo-LauncherImageName $Image
+    foreach ($p in @($Paths | Where-Object { $_ })) {
+        $p = [Environment]::ExpandEnvironmentVariables([string]$p)
+        $files = if (Test-Path -LiteralPath $p -PathType Container) {
+            foreach ($n in 'compose.yaml', 'compose.yml', 'docker-compose.yml', 'docker-compose.yaml') {
+                $c = Join-Path $p $n; if (Test-Path -LiteralPath $c -PathType Leaf) { $c }
+            }
+        } elseif (Test-Path -LiteralPath $p -PathType Leaf) { $p }
+        foreach ($file in @($files)) {
+            try { $lines = Get-Content -LiteralPath $file -Encoding UTF8 -ErrorAction Stop } catch { continue }
+            $inServices = $false; $indent = -1; $service = $null; $propIndent = -1
+            foreach ($line in $lines) {
+                if ($line -match '^\s*(#|$)') { continue }
+                if ($line -match '^\S') { $inServices = ($line -match '^services:\s*(#.*)?$'); $indent = -1; $service = $null; $propIndent = -1; continue }
+                if (-not $inServices) { continue }
+                $lead = $line.Length - $line.TrimStart().Length
+                if ($indent -lt 0 -and $line -match '^\s+[\w.-]+:\s*(#.*)?$') { $indent = $lead }
+                if ($lead -eq $indent -and $line -match '^\s+([\w.-]+):\s*(#.*)?$') { $service = $Matches[1]; $propIndent = -1; continue }
+                if ($service -and $lead -gt $indent -and $propIndent -lt 0) { $propIndent = $lead }   # the service's own keys
+                if ($service -and $lead -eq $propIndent -and $line -match '^\s+image:\s*(\S+)') {
+                    if ((ConvertTo-LauncherImageName $Matches[1]) -eq $want) {
+                        return @{ File = (Resolve-Path -LiteralPath $file).ProviderPath; Folder = (Split-Path -Parent (Resolve-Path -LiteralPath $file).ProviderPath); Service = $service }
+                    }
+                }
+            }
+        }
+    }
+    return $null
 }
 
 function Get-LauncherContainerUrl {
@@ -1652,32 +1692,50 @@ $(Get-LauncherScrollStyle)
 
             & $setStatus "$($Tool.Name) isn't answering at $url."
             $buttons = @('Try again', 'Open anyway', 'Close')
+            $plan = $null
             $text = "$($Tool.Name) didn't answer at $url, so it isn't running at the moment.`n`n"
             if ($box -and $box.Container -and -not $box.Container.Running) {
+                $plan = @{ Kind = 'container'; Name = $box.Container.Name }
                 $text = "$($Tool.Name)'s Docker container, $($box.Container.Name), is stopped.`n`n" +
                         "Press Start it and the launcher starts the container, then opens $($Tool.Name) once it answers."
                 & $setStatus "$($Tool.Name)'s container, $($box.Container.Name), is stopped."
-                $buttons = @('Start it', 'Open anyway', 'Close')
             } elseif ($box -and -not $box.DockerUp) {
                 $text += "Docker isn't answering on this PC either ($($box.Error)). Start Docker Desktop and its container, give it a moment, then press Try again."
             } elseif ($box -and $box.Container) {
                 $text += "Its Docker container, $($box.Container.Name), is running but the app isn't answering yet. Give it a moment, then press Try again."
+            } elseif ($box) {
+                # Docker is up but has no container for it: look in this PC's compose files.
+                $svc = Find-LauncherComposeService -Image $Tool.Image -Paths @($settings['ComposeFiles'])
+                if ($svc) {
+                    $plan = @{ Kind = 'compose'; Name = $svc.Service; File = $svc.File; Folder = $svc.Folder }
+                    $text = "There's no Docker container for $($Tool.Name) on this PC yet.`n`n" +
+                            "It's the $($svc.Service) service in $($svc.File). Press Start it and the launcher runs docker compose up for that service only, then opens $($Tool.Name) once it answers."
+                    & $setStatus "$($Tool.Name) has no container yet ($($svc.Service) in $($svc.File))."
+                } else {
+                    $text = "There's no Docker container for $($Tool.Name) on this PC yet.`n`n" +
+                            "Start it with docker compose up -d in the folder with its compose file, then press Try again. To let the launcher start it for you, add that compose file to ComposeFiles in the launcher's settings.json."
+                }
             } else {
                 $text += "If it runs in Docker, start its container (or the PC or NAS it runs on), give it a moment, then press Try again."
             }
+            if ($plan) { $buttons = @('Start it', 'Open anyway', 'Close') }
             $pick = Show-LauncherMessage -Owner $window -Text $text -Kind 'Warning' -Heading "$($Tool.Name) isn't running" `
                         -Buttons $buttons -Accent $accent -AccentText $accentText -Background $background
             if ($pick -eq 'Open anyway') { return $url }
-            if ($pick -eq 'Start it') {
-                $name = $box.Container.Name
+            if ($pick -eq 'Start it' -and $plan) {
+                $name = $plan.Name
                 & $setStatus "Starting $name..."
                 $window.Cursor = [System.Windows.Input.Cursors]::Wait
                 & $pump
                 try {
-                    $started = Invoke-LauncherDocker @('start', $name) -TimeoutMs 30000
+                    $started = if ($plan.Kind -eq 'compose') {
+                        Invoke-LauncherDocker @('compose', '-f', $plan.File, 'up', '-d', $plan.Name) -TimeoutMs 180000 -WorkingDirectory $plan.Folder
+                    } else {
+                        Invoke-LauncherDocker @('start', $name) -TimeoutMs 30000
+                    }
                     if (-not $started.Ok) {
                         $window.Cursor = $null
-                        & $showError "Couldn't start the $name container.`n`n$($started.Error)"
+                        & $showError "Couldn't start $name.`n`n$($started.Error)"
                         continue
                     }
                     # Wait up to 30 seconds for the app inside to answer.
@@ -2357,7 +2415,7 @@ $(Get-LauncherScrollStyle)
             '',
             'On each tile or row',
             "    Folder opens the tool's project folder; Readme, Help and GitHub open its README, guide and repo when it has them. The version and date are the newest build's.",
-            "    A web app is checked before the browser opens. If it isn't answering, the launcher says so (start its container, then Try again) instead of opening a page that can't be reached. A web app on this PC whose Docker image the launcher knows opens on the port its container uses, and a stopped container can be started from that message (Start it).",
+            "    A web app is checked before the browser opens. If it isn't answering, the launcher says so (start its container, then Try again) instead of opening a page that can't be reached. A web app on this PC whose Docker image the launcher knows opens on the port its container uses, and a stopped container, or one listed in a compose file named in settings.json, can be started from that message (Start it).",
             '',
             'The tools folder',
             "    Tools folder... chooses where the launcher looks; Refresh (F5) looks again after you add or build a tool."

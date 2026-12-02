@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.16] - 2026-12-02
+### Added
+- **Start an app that has no container yet.** `"ComposeFiles"` in `settings.json` lists compose files (or their
+  folders) on this PC. When a web app has no Docker container at all, the *isn't running* message finds the service
+  that uses its image in those files and offers **Start it**, which runs `docker compose up -d <service>` from the
+  file's folder (so its `.env` is read), waits for the app to answer and opens it.
+- Without a matching compose file, the message says there's no container yet and how to start it.
+
 ## [1.15] - 2026-12-02
 ### Added
 - **Web apps follow their Docker port.** With `"Image"` set for a web app on this PC (in its `launcher.json` or
