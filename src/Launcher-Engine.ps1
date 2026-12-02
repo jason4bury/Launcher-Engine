@@ -36,7 +36,7 @@
 #Requires -Version 5.1
 
 $script:EngineName    = 'Launcher Engine'
-$script:EngineVersion = '1.14'
+$script:EngineVersion = '1.15'
 $script:EngineDate    = '2026-11-16'
 
 # ===========================================================================
@@ -256,6 +256,7 @@ function Get-LauncherTool {
         Private      = ($PrivateRoot -or (ConvertTo-LauncherBool (Get-LauncherValue $layers @('Private'))))
         Hidden       = ConvertTo-LauncherBool (Get-LauncherValue @($ProfileEntry, $launcher) @('Hidden'))
         CheckRunning = ([string](Get-LauncherValue @($ProfileEntry, $launcher) @('CheckRunning')) -ne 'false')
+        Image        = [string](Get-LauncherValue @($ProfileEntry, $launcher) @('Image', 'DockerImage'))
         IconPath     = $null
         HelpPath     = $null
         RepoUrl      = $null
@@ -550,6 +551,108 @@ function Test-LauncherWebApp {
     } finally {
         if ($response) { $response.Close() }
     }
+}
+
+function Invoke-LauncherDocker {
+    <# Runs the docker command line, hidden, and gives back what it printed:
+       @{ Ok; Lines; Error }. Ok is $false when docker isn't installed, fails
+       (Docker Desktop not running, say) or takes longer than $TimeoutMs. #>
+    param([Parameter(Mandatory)][string[]]$Arguments, [int]$TimeoutMs = 5000)
+    $result = @{ Ok = $false; Lines = @(); Error = '' }
+    $docker = Get-Command 'docker.exe', 'docker' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $docker) { $result.Error = 'Docker is not installed on this PC.'; return $result }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $docker.Source
+    $psi.Arguments = ($Arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    try {
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit($TimeoutMs)) {
+            try { $proc.Kill() } catch { Write-Verbose "docker already ended: $($_.Exception.Message)" }
+            $result.Error = 'Docker took too long to answer.'
+            return $result
+        }
+        $result.Lines = @($outTask.Result -split "`r?`n" | Where-Object { $_ })
+        $result.Error = $errTask.Result.Trim()
+        $result.Ok = ($proc.ExitCode -eq 0)
+    } catch {
+        $result.Error = $_.Exception.Message
+    }
+    return $result
+}
+
+function ConvertTo-LauncherImageName {
+    # "docker.io/library/nginx:1.27" and "nginx" both become "nginx"; the tag and digest go.
+    param([string]$Image)
+    $i = $Image.Trim().ToLowerInvariant() -replace '@sha256:.*$', ''
+    $slash = $i.LastIndexOf('/')
+    $colon = $i.LastIndexOf(':')
+    if ($colon -gt $slash) { $i = $i.Substring(0, $colon) }
+    $i = $i -replace '^(docker\.io|index\.docker\.io|registry-1\.docker\.io)/', ''
+    return ($i -replace '^library/', '')
+}
+
+function Find-LauncherContainer {
+    <# Finds the containers made from $Image in `docker ps -a` lines
+       ("name|image|state|ports"), running ones first. A container whose image
+       line is only an ID (its image was pulled again since) still matches by
+       name: the image's last part ("mp3-library"), or Compose's
+       "<project>-mp3-library-1". Each has Name, State, Running, HostPorts
+       (the ports it publishes on the PC) and HostPort (the first, or 0). #>
+    param([Parameter(Mandatory)][string]$Image, [string[]]$PsLines)
+    $want = ConvertTo-LauncherImageName $Image
+    $base = ($want -split '/')[-1]
+    $found = foreach ($line in $PsLines) {
+        $parts = $line -split '\|', 4
+        if ($parts.Count -lt 3) { continue }
+        $name = $parts[0].Trim(); $img = $parts[1].Trim(); $st = $parts[2].Trim().ToLowerInvariant()
+        $ports = if ($parts.Count -ge 4) { $parts[3] } else { '' }
+        $match = ((ConvertTo-LauncherImageName $img) -eq $want) -or
+                 ($name -ieq $base) -or ($name -match ('^[\w.-]+[-_]' + [regex]::Escape($base) + '[-_]\d+$'))
+        if (-not $match) { continue }
+        $hostPorts = @([regex]::Matches($ports, ':(\d+)->\d+/tcp') | ForEach-Object { [int]$_.Groups[1].Value } | Select-Object -Unique)
+        $hostPort = if ($hostPorts.Count) { $hostPorts[0] } else { 0 }
+        [pscustomobject]@{ Name = $name; State = $st; Running = ($st -eq 'running'); HostPort = $hostPort; HostPorts = $hostPorts }
+    }
+    return @($found | Sort-Object @{ Expression = { -not $_.Running } }, Name)
+}
+
+function Get-LauncherContainer {
+    <# Asks Docker on this PC for $Image's container. Returns
+       @{ Container (or $null); DockerUp; Error }. #>
+    param([Parameter(Mandatory)][string]$Image)
+    $ps = Invoke-LauncherDocker @('ps', '-a', '--format', '{{.Names}}|{{.Image}}|{{.State}}|{{.Ports}}')
+    if (-not $ps.Ok) { return @{ Container = $null; DockerUp = $false; Error = $ps.Error } }
+    return @{ Container = (Find-LauncherContainer -Image $Image -PsLines $ps.Lines | Select-Object -First 1); DockerUp = $true; Error = '' }
+}
+
+function Set-LauncherUrlPort {
+    # http://localhost:3000/x with 8084 -> http://localhost:8084/x
+    param([Parameter(Mandatory)][string]$Url, [Parameter(Mandatory)][int]$Port)
+    $b = New-Object System.UriBuilder $Url
+    $b.Port = $Port
+    return $b.Uri.AbsoluteUri
+}
+
+function Get-LauncherContainerUrl {
+    <# The address to open for a running container: the profile's own port if
+       the container publishes it, else the first port it publishes on the PC. #>
+    param([Parameter(Mandatory)][string]$Url, [object]$Container)
+    if (-not $Container -or -not $Container.Running -or -not $Container.HostPort) { return $Url }
+    if (@($Container.HostPorts) -contains ([Uri]$Url).Port) { return $Url }
+    return (Set-LauncherUrlPort -Url $Url -Port $Container.HostPort)
+}
+
+function Test-LauncherLocalUrl {
+    # True for an address on this PC (localhost, 127.0.0.1, [::1]).
+    param([string]$Url)
+    try { $u = [Uri]$Url } catch { return $false }
+    return (@('localhost', '127.0.0.1', '[::1]', '::1') -contains $u.Host.ToLowerInvariant())
 }
 
 # ===========================================================================
@@ -1523,23 +1626,74 @@ $(Get-LauncherScrollStyle)
 
     # Before a web app opens in the browser, check it answers. If it doesn't,
     # say so in the launcher's own look instead of a "can't reach this page"
-    # tab. Returns $true to go ahead and open it.
+    # tab. A web app with an Image on this PC gets its port from Docker, so a
+    # port changed in the compose file is followed, and a stopped container
+    # can be started from the message. Returns the address to open, or $null.
+    $pump = { $window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Render) }
     $checkWebApp = {
         param([object]$Tool)
-        if ($Tool.Mode -ne 'url' -or -not $Tool.CheckRunning -or $Tool.Target -notmatch '^https?://') { return $true }
+        $url = $Tool.Target
+        if ($Tool.Mode -ne 'url' -or $url -notmatch '^https?://') { return $url }
+        $useDocker = $Tool.Image -and (Test-LauncherLocalUrl $url)
+        if (-not $Tool.CheckRunning -and -not $useDocker) { return $url }
         while ($true) {
             & $setStatus "Checking $($Tool.Name) is running..."
             $window.Cursor = [System.Windows.Input.Cursors]::Wait
-            $window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Render)
-            try { $up = Test-LauncherWebApp -Url $Tool.Target } finally { $window.Cursor = $null }
-            if ($up) { return $true }
-            & $setStatus "$($Tool.Name) isn't answering at $($Tool.Target)."
-            $text = "$($Tool.Name) didn't answer at $($Tool.Target), so it isn't running at the moment.`n`n" +
-                    "If it runs in Docker, start its container (or the PC or NAS it runs on), give it a moment, then press Try again."
+            & $pump
+            $box = $null
+            try {
+                if ($useDocker) {
+                    $box = Get-LauncherContainer -Image $Tool.Image
+                    $url = Get-LauncherContainerUrl -Url $Tool.Target -Container $box.Container
+                }
+                $up = (-not $Tool.CheckRunning) -or (Test-LauncherWebApp -Url $url)
+            } finally { $window.Cursor = $null }
+            if ($up) { return $url }
+
+            & $setStatus "$($Tool.Name) isn't answering at $url."
+            $buttons = @('Try again', 'Open anyway', 'Close')
+            $text = "$($Tool.Name) didn't answer at $url, so it isn't running at the moment.`n`n"
+            if ($box -and $box.Container -and -not $box.Container.Running) {
+                $text = "$($Tool.Name)'s Docker container, $($box.Container.Name), is stopped.`n`n" +
+                        "Press Start it and the launcher starts the container, then opens $($Tool.Name) once it answers."
+                & $setStatus "$($Tool.Name)'s container, $($box.Container.Name), is stopped."
+                $buttons = @('Start it', 'Open anyway', 'Close')
+            } elseif ($box -and -not $box.DockerUp) {
+                $text += "Docker isn't answering on this PC either ($($box.Error)). Start Docker Desktop and its container, give it a moment, then press Try again."
+            } elseif ($box -and $box.Container) {
+                $text += "Its Docker container, $($box.Container.Name), is running but the app isn't answering yet. Give it a moment, then press Try again."
+            } else {
+                $text += "If it runs in Docker, start its container (or the PC or NAS it runs on), give it a moment, then press Try again."
+            }
             $pick = Show-LauncherMessage -Owner $window -Text $text -Kind 'Warning' -Heading "$($Tool.Name) isn't running" `
-                        -Buttons @('Try again', 'Open anyway', 'Close') -Accent $accent -AccentText $accentText -Background $background
-            if ($pick -eq 'Open anyway') { return $true }
-            if ($pick -ne 'Try again') { return $false }
+                        -Buttons $buttons -Accent $accent -AccentText $accentText -Background $background
+            if ($pick -eq 'Open anyway') { return $url }
+            if ($pick -eq 'Start it') {
+                $name = $box.Container.Name
+                & $setStatus "Starting $name..."
+                $window.Cursor = [System.Windows.Input.Cursors]::Wait
+                & $pump
+                try {
+                    $started = Invoke-LauncherDocker @('start', $name) -TimeoutMs 30000
+                    if (-not $started.Ok) {
+                        $window.Cursor = $null
+                        & $showError "Couldn't start the $name container.`n`n$($started.Error)"
+                        continue
+                    }
+                    # Wait up to 30 seconds for the app inside to answer.
+                    $until = (Get-Date).AddSeconds(30)
+                    while ((Get-Date) -lt $until) {
+                        & $setStatus "Started $name. Waiting for $($Tool.Name) to answer..."
+                        & $pump
+                        $now = Get-LauncherContainer -Image $Tool.Image
+                        $url = Get-LauncherContainerUrl -Url $Tool.Target -Container $now.Container
+                        if (Test-LauncherWebApp -Url $url -TimeoutMs 1500) { return $url }
+                        Start-Sleep -Milliseconds 500
+                    }
+                } finally { $window.Cursor = $null }
+                continue
+            }
+            if ($pick -ne 'Try again') { return $null }
         }
     }
 
@@ -1549,7 +1703,11 @@ $(Get-LauncherScrollStyle)
         try {
             switch ($Tag.Action) {
                 'Open' {
-                    if (-not (& $checkWebApp $tool)) { break }
+                    if ($tool.Mode -eq 'url' -and $tool.Target) {
+                        $openUrl = & $checkWebApp $tool
+                        if (-not $openUrl) { break }
+                        if ($openUrl -ne $tool.Target) { $tool = $tool.PSObject.Copy(); $tool.Target = $openUrl }
+                    }
                     $result = Invoke-LauncherTool -Tool $tool
                     if ($result -eq 'cancelled') { & $setStatus "Didn't start $($tool.Name): the administrator prompt was cancelled." }
                     else { & $setStatus ("Started {0}{1} at {2:HH:mm}." -f $tool.Name, $(if ($tool.RequireAdmin) { ' as administrator' } else { '' }), (Get-Date)) }
@@ -2199,7 +2357,7 @@ $(Get-LauncherScrollStyle)
             '',
             'On each tile or row',
             "    Folder opens the tool's project folder; Readme, Help and GitHub open its README, guide and repo when it has them. The version and date are the newest build's.",
-            "    A web app is checked before the browser opens. If it isn't answering, the launcher says so (start its container, then Try again) instead of opening a page that can't be reached.",
+            "    A web app is checked before the browser opens. If it isn't answering, the launcher says so (start its container, then Try again) instead of opening a page that can't be reached. A web app on this PC whose Docker image the launcher knows opens on the port its container uses, and a stopped container can be started from that message (Start it).",
             '',
             'The tools folder',
             "    Tools folder... chooses where the launcher looks; Refresh (F5) looks again after you add or build a tool."

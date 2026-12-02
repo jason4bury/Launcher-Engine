@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.15] - 2026-12-02
+### Added
+- **Web apps follow their Docker port.** With `"Image"` set for a web app on this PC (in its `launcher.json` or
+  profile entry), Open asks Docker which port the app's container publishes and opens that, so a port changed in
+  the compose file is picked up without touching the launcher. Containers made by Compose are found by name too.
+- **Start it.** When the app's container is stopped, the *isn't running* message offers **Start it**, which starts
+  the container, waits up to 30 seconds for the app to answer and then opens it.
+- The message says when Docker itself isn't answering.
+
 ## [1.14] - 2026-12-02
 ### Added
 - **Web apps are checked before they open.** Open asks the web app's address for a page first. If nothing

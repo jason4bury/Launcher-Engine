@@ -201,6 +201,32 @@ try {
     Assert-Equal (Test-LauncherWebApp "http://127.0.0.1:$freePort/" -TimeoutMs 1500) $false 'nothing listening means not running'
     Assert-Equal (Test-LauncherWebApp 'file:///C:/x.html') $true 'non-web addresses are not checked'
 
+    Write-Host 'Docker ports'
+    Assert-Equal (ConvertTo-LauncherImageName 'docker.io/someone/web-thing:1.02') 'someone/web-thing' 'image name without registry or tag'
+    Assert-Equal (ConvertTo-LauncherImageName 'myhost:5000/web-thing') 'myhost:5000/web-thing' "a registry's port is not a tag"
+    $psLines = @(
+        'web-thing-test|someone/web-thing:latest|exited|',
+        'web-thing|someone/web-thing:latest|running|0.0.0.0:8084->3000/tcp, [::]:8084->3000/tcp',
+        'other|someone/other:latest|running|0.0.0.0:9000->9000/tcp'
+    )
+    $hit = @(Find-LauncherContainer -Image 'someone/web-thing' -PsLines $psLines)
+    Assert-Equal $hit.Count 2 'both containers from the image found, the other one not'
+    Assert-Equal $hit[0].Name 'web-thing' 'the running one first'
+    Assert-Equal $hit[0].HostPort 8084 'host port read from the compose mapping'
+    Assert-Equal $hit[1].Running $false 'a stopped container is marked as stopped'
+    $byName = @(Find-LauncherContainer -Image 'someone/web-thing:latest' -PsLines @('music-web-thing-1|0123456789ab|running|0.0.0.0:8090->3000/tcp'))
+    Assert-Equal $byName[0].HostPort 8090 "found by Compose's name when the image line is only an ID"
+    Assert-Equal @(Find-LauncherContainer -Image 'someone/web-thing' -PsLines @('nothing-here|someone/x|running|')).Count 0 'no match, nothing found'
+    Assert-Equal (Set-LauncherUrlPort 'http://localhost:3000/' 8084) 'http://localhost:8084/' 'port swapped in the address'
+    Assert-Equal (Get-LauncherContainerUrl 'http://localhost:3000/' $hit[0]) 'http://localhost:8084/' 'the container''s port wins over the profile''s'
+    $two = [pscustomobject]@{ Running = $true; HostPort = 8000; HostPorts = @(8000, 9000) }
+    Assert-Equal (Get-LauncherContainerUrl 'http://localhost:9000/' $two) 'http://localhost:9000/' 'the profile''s port kept when the container publishes it'
+    Assert-Equal (Get-LauncherContainerUrl 'http://localhost:3000/' $hit[1]) 'http://localhost:3000/' 'a stopped container leaves the address alone'
+    Assert-Equal (Test-LauncherLocalUrl 'http://localhost:3000') $true 'localhost is this PC'
+    Assert-Equal (Test-LauncherLocalUrl 'http://192.168.1.20:3060') $false 'a NAS address is not this PC'
+    $tdImg = Get-LauncherTool -ProjectPath $d -ProfileEntry ('{ "Url": "http://localhost:3000", "Image": "someone/web-thing" }' | ConvertFrom-Json)
+    Assert-Equal $tdImg.Image 'someone/web-thing' 'Image read from the profile'
+
     Write-Host 'Epsilon (script release + shortcut, no exe)'
     # Build.cmd's layout for a tool without an exe: versioned release folders and
     # Builds\<App Name>.lnk. An old exe left beside them must not win.
