@@ -36,7 +36,7 @@
 #Requires -Version 5.1
 
 $script:EngineName    = 'Launcher Engine'
-$script:EngineVersion = '1.13'
+$script:EngineVersion = '1.14'
 $script:EngineDate    = '2026-11-16'
 
 # ===========================================================================
@@ -255,6 +255,7 @@ function Get-LauncherTool {
         RequireAdmin = ConvertTo-LauncherBool (Get-LauncherValue $layers @('RequireAdmin', 'Ps2exe.RequireAdmin'))
         Private      = ($PrivateRoot -or (ConvertTo-LauncherBool (Get-LauncherValue $layers @('Private'))))
         Hidden       = ConvertTo-LauncherBool (Get-LauncherValue @($ProfileEntry, $launcher) @('Hidden'))
+        CheckRunning = ([string](Get-LauncherValue @($ProfileEntry, $launcher) @('CheckRunning')) -ne 'false')
         IconPath     = $null
         HelpPath     = $null
         RepoUrl      = $null
@@ -512,6 +513,42 @@ function Open-LauncherPath {
         Start-Process -FilePath $Path -ErrorAction Stop
     } catch {
         Start-Process -FilePath 'notepad.exe' -ArgumentList "`"$Path`"" -ErrorAction Stop
+    }
+}
+
+function Test-LauncherWebApp {
+    <# Asks a web app's address for a page and says whether it answered.
+       Any reply counts (even "not found" or "please sign in"), except a
+       gateway's "nothing behind me" (502, 503, 504), which is what a reverse
+       proxy says when the app's container is stopped. A refused connection,
+       an unknown name or no reply within $TimeoutMs means it isn't running.
+       Addresses that aren't http(s) are taken as answering. #>
+    param([Parameter(Mandatory)][string]$Url, [int]$TimeoutMs = 2500)
+    if ($Url -notmatch '^https?://') { return $true }
+    $response = $null
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($Url)
+        $req.Method = 'GET'
+        $req.Timeout = $TimeoutMs
+        $req.ReadWriteTimeout = $TimeoutMs
+        $req.AllowAutoRedirect = $false
+        $req.Proxy = $null                     # no proxy lookup: that alone can take seconds
+        $req.UserAgent = "Launcher-Engine/$script:EngineVersion"
+        $response = $req.GetResponse()
+        return $true
+    } catch [System.Net.WebException] {
+        $ex = $_.Exception
+        if ($ex.Response) {
+            $code = [int]$ex.Response.StatusCode
+            $ex.Response.Close()
+            return (@(502, 503, 504) -notcontains $code)
+        }
+        # A certificate the PC doesn't trust still means a server answered.
+        return (@('TrustFailure', 'SecureChannelFailure') -contains [string]$ex.Status)
+    } catch {
+        return $false
+    } finally {
+        if ($response) { $response.Close() }
     }
 }
 
@@ -1484,12 +1521,35 @@ $(Get-LauncherScrollStyle)
         $null = Show-LauncherMessage -Owner $window -Text $Text -Kind 'Warning' -Accent $accent -AccentText $accentText -Background $background
     }
 
+    # Before a web app opens in the browser, check it answers. If it doesn't,
+    # say so in the launcher's own look instead of a "can't reach this page"
+    # tab. Returns $true to go ahead and open it.
+    $checkWebApp = {
+        param([object]$Tool)
+        if ($Tool.Mode -ne 'url' -or -not $Tool.CheckRunning -or $Tool.Target -notmatch '^https?://') { return $true }
+        while ($true) {
+            & $setStatus "Checking $($Tool.Name) is running..."
+            $window.Cursor = [System.Windows.Input.Cursors]::Wait
+            $window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Render)
+            try { $up = Test-LauncherWebApp -Url $Tool.Target } finally { $window.Cursor = $null }
+            if ($up) { return $true }
+            & $setStatus "$($Tool.Name) isn't answering at $($Tool.Target)."
+            $text = "$($Tool.Name) didn't answer at $($Tool.Target), so it isn't running at the moment.`n`n" +
+                    "If it runs in Docker, start its container (or the PC or NAS it runs on), give it a moment, then press Try again."
+            $pick = Show-LauncherMessage -Owner $window -Text $text -Kind 'Warning' -Heading "$($Tool.Name) isn't running" `
+                        -Buttons @('Try again', 'Open anyway', 'Close') -Accent $accent -AccentText $accentText -Background $background
+            if ($pick -eq 'Open anyway') { return $true }
+            if ($pick -ne 'Try again') { return $false }
+        }
+    }
+
     $runAction = {
         param([hashtable]$Tag)
         $tool = $Tag.Tool
         try {
             switch ($Tag.Action) {
                 'Open' {
+                    if (-not (& $checkWebApp $tool)) { break }
                     $result = Invoke-LauncherTool -Tool $tool
                     if ($result -eq 'cancelled') { & $setStatus "Didn't start $($tool.Name): the administrator prompt was cancelled." }
                     else { & $setStatus ("Started {0}{1} at {2:HH:mm}." -f $tool.Name, $(if ($tool.RequireAdmin) { ' as administrator' } else { '' }), (Get-Date)) }
@@ -2139,6 +2199,7 @@ $(Get-LauncherScrollStyle)
             '',
             'On each tile or row',
             "    Folder opens the tool's project folder; Readme, Help and GitHub open its README, guide and repo when it has them. The version and date are the newest build's.",
+            "    A web app is checked before the browser opens. If it isn't answering, the launcher says so (start its container, then Try again) instead of opening a page that can't be reached.",
             '',
             'The tools folder',
             "    Tools folder... chooses where the launcher looks; Refresh (F5) looks again after you add or build a tool."

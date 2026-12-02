@@ -166,6 +166,40 @@ try {
     Assert-Equal $td.Target 'http://localhost:3000' 'URL from the profile'
     Assert-Equal (Split-Path -Leaf $td.IconPath) 'Delta-Web.png' 'icon found as assets\<Folder>.png'
     Assert-Equal $td.Warning '' 'no missing-build warning for a web app'
+    Assert-Equal $td.CheckRunning $true 'web apps are checked before opening unless told not to'
+    $tdOff = Get-LauncherTool -ProjectPath $d -ProfileEntry ('{ "Url": "http://localhost:3000", "CheckRunning": false }' | ConvertFrom-Json)
+    Assert-Equal $tdOff.CheckRunning $false '"CheckRunning": false turns the check off'
+
+    Write-Host 'Is the web app running?'
+    # A tiny made-up web server on a free local port: /ok answers 200,
+    # /missing 404 and /gateway 503 (what a proxy says when the app is down).
+    $tcp = New-Object System.Net.Sockets.TcpListener ([System.Net.IPAddress]::Loopback, 0)
+    $tcp.Start()
+    $port = $tcp.LocalEndpoint.Port
+    $server = [powershell]::Create().AddScript({
+        param($Listener)
+        for ($i = 0; $i -lt 3; $i++) {
+            $client = $Listener.AcceptTcpClient()
+            $stream = $client.GetStream()
+            $reader = New-Object System.IO.StreamReader $stream
+            $line = $reader.ReadLine()
+            while ($reader.ReadLine()) { }
+            $status = if ($line -match ' /missing ') { '404 Not Found' } elseif ($line -match ' /gateway ') { '503 Service Unavailable' } else { '200 OK' }
+            $bytes = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $status`r`nContent-Length: 2`r`nConnection: close`r`n`r`nhi")
+            $stream.Write($bytes, 0, $bytes.Length); $stream.Flush(); $client.Close()
+        }
+    }).AddArgument($tcp)
+    $serverRun = $server.BeginInvoke()
+    try {
+        Assert-Equal (Test-LauncherWebApp "http://127.0.0.1:$port/ok") $true 'a page that answers counts as running'
+        Assert-Equal (Test-LauncherWebApp "http://127.0.0.1:$port/missing") $true 'even "not found" means something answered'
+        Assert-Equal (Test-LauncherWebApp "http://127.0.0.1:$port/gateway") $false 'a proxy saying "unavailable" means the app is down'
+        $null = $server.EndInvoke($serverRun)
+    } finally { $tcp.Stop(); $server.Dispose() }
+    $closed = New-Object System.Net.Sockets.TcpListener ([System.Net.IPAddress]::Loopback, 0)
+    $closed.Start(); $freePort = $closed.LocalEndpoint.Port; $closed.Stop()
+    Assert-Equal (Test-LauncherWebApp "http://127.0.0.1:$freePort/" -TimeoutMs 1500) $false 'nothing listening means not running'
+    Assert-Equal (Test-LauncherWebApp 'file:///C:/x.html') $true 'non-web addresses are not checked'
 
     Write-Host 'Epsilon (script release + shortcut, no exe)'
     # Build.cmd's layout for a tool without an exe: versioned release folders and

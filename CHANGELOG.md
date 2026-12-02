@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.14] - 2026-12-02
+### Added
+- **Web apps are checked before they open.** Open asks the web app's address for a page first. If nothing
+  answers (or a proxy says the app is unavailable), the launcher shows a message in its own look, such as
+  *Music Stats isn't running*, with **Try again**, **Open anyway** and **Close**, instead of opening a browser
+  tab that can't reach the page. `"CheckRunning": false` in a tool's `launcher.json` or profile entry skips the check.
+- **Help** mentions the check.
+
 ## [1.13] - 2026-12-01
 ### Changed
 - **Help** (Private tools, shown while unlocked) mentions the **Password...** button, which changes the password.
