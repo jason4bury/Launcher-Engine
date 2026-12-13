@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.17] - 2026-12-13
+
+### Changed
+- Choosing a folder (Add folder, Compose folders...) now opens Windows' own Explorer-style folder window (Quick access, search, New folder and a Select Folder button) instead of the old "Browse For Folder" tree. It still opens on the folder already set, or the nearest one above it that still exists.
+
 ## [1.16] - 2026-12-02
 ### Added
 - **Start an app that has no container yet.** `"ComposeFiles"` in `settings.json` lists compose files (or their
