@@ -20,7 +20,7 @@
     plus Source\CHANGELOG.md (version and date), Source\README.md (tagline)
     and Source\.git\config (repo link). Nothing is fetched from the internet.
 
-    Private tools (the profile's PrivateRoots, e.g. Home\Private\, or any
+    Private tools (the profile's PrivateRoots, e.g. E:\Created\Private\, or any
     tool flagged "Private": true) stay hidden until they are unlocked with
     the launcher password (the Unlock button or Ctrl+Shift+U). If the profile names a Vault, the
     same password also attaches and unlocks the BitLocker VHDX that holds
@@ -741,7 +741,7 @@ function Save-LauncherSettings {
 # ===========================================================================
 #  The password is a privacy curtain: it only decides whether private tiles
 #  are shown. The real protection is the BitLocker vault (a VHDX mounted at
-#  Home\Private\), which the same password unlocks when the profile has a
+#  E:\Created\Private\), which the same password unlocks when the profile has a
 #  Vault. Only a salted PBKDF2-SHA256 hash is kept, in settings.json.
 
 function ConvertFrom-LauncherSecureString {

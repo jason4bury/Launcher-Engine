@@ -81,7 +81,7 @@ try {
     New-TestFile (Join-Path $d 'Source\assets\Delta-Web.png') 'x'
     New-Item -ItemType Directory -Path (Join-Path $d 'Builds') -Force | Out-Null
 
-    # A private root (like Home\Private\): everything in it is private
+    # A private root (like E:\Created\Private\): everything in it is private
     New-TestFile (Join-Path $root 'Vaulted\Hidden-Tool\Builds\Hidden Tool v1.00.exe') 'x'
     New-TestFile (Join-Path $root 'Vaulted\Hidden-Tool\Source\CHANGELOG.md') "## [1.00] - 2026-11-07`n"
     New-TestFile (Join-Path $root 'Vaulted\Sorted-Tool\Builds\Sorted Tool v1.00.exe') 'x'
