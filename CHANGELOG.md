@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.18] - 2026-12-19
+### Added
+- **A loading popup at startup.** While the launcher reads its tools and builds its window, a small popup in the
+  launcher's own colours shows its logo, name and version, a progress bar, and which app it is reading
+  ("31 of 74 · Music Stats"). It closes as soon as the main window has drawn. `"LoadingPopup": false` in the profile
+  turns it off.
+
+### Changed
+- The folder window's code is now compiled the first time a folder window opens, not at every start, so the
+  launcher shows something about a quarter of a second sooner.
+
 ## [1.17] - 2026-12-13
 
 ### Changed

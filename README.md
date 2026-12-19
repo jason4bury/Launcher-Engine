@@ -6,7 +6,7 @@
 
 The shared code behind the Home Launcher: finds tools from the folder layout and shows them as tiles you can search and start.
 
-![Version](https://img.shields.io/badge/version-v1.17-blue) ![Platform](https://img.shields.io/badge/platform-Windows-0078D6) ![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%7C%207-5391FE) ![Licence](https://img.shields.io/badge/licence-MIT-green) ![Last commit](https://img.shields.io/github/last-commit/jason4bury/Launcher-Engine)
+![Version](https://img.shields.io/badge/version-v1.18-blue) ![Platform](https://img.shields.io/badge/platform-Windows-0078D6) ![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%7C%207-5391FE) ![Licence](https://img.shields.io/badge/licence-MIT-green) ![Last commit](https://img.shields.io/github/last-commit/jason4bury/Launcher-Engine)
 
 ## ✨ Features
 
@@ -29,6 +29,7 @@ One PowerShell/WPF codebase, so a fix or feature lands in every launcher at once
 - Starts exes, script-release shortcuts (`.lnk`), PowerShell and Python scripts, batch files, web pages and web-app URLs, with **Run as admin**.
 - **Checks a web app is running** before opening it: if its address doesn't answer (or a proxy says it's unavailable), a message in the launcher's look says so, with **Try again** and **Open anyway**, instead of a browser tab that can't reach the page.
 - **Follows Docker ports**: give a web app on this PC its image (`"Image": "someone/web-app"`) and the launcher asks Docker which port its container publishes when you open it, so changing the port in your compose file needs no launcher change. A stopped container can be started from the message with **Start it**, and so can an app with no container yet when its compose folder is added with **Compose folders...** (shown when a tool has an `Image`).
+- **Loading popup**: while the launcher starts, a small popup in its colours shows a progress bar and which app it is reading, then closes when the window appears.
 - The window: tools grouped in sections, shown as tabs (`SectionTabs`) or as headings that fold away (remembered), tiles or a compact list (the View button), search that opens folded sections holding a match, quick links (folder, help, GitHub), status bar, About and Exit buttons, keyboard shortcuts, and colours, logo and titles from the profile.
 - **Private-tool lock**: private tools (anything under the profile's `PrivateRoots`, or flagged `"Private": true`) stay hidden until **Unlock** (or Ctrl+Shift+U) and the launcher password. The same button, now **Lock**, the same keys, idle time or closing the window hides them again. Only a salted PBKDF2-SHA256 hash of the password is kept.
 - **Vault**: if the profile names a BitLocker VHDX, unlocking also attaches and unlocks it with the same password (UAC prompt), and locking locks and detaches it, unless a tool is still running from it.
@@ -84,6 +85,7 @@ Builds a made-up tools folder in `%TEMP%`, checks what discovery finds (includin
 | `Categories`, `DefaultCategory` | Category order, and the category for tools without one |
 | `SectionTabs` | `true` shows one tab per category instead of headings down the page |
 | `WindowWidth`, `WindowHeight` | Window size (default 1060 wide, full screen height) |
+| `LoadingPopup` | `false` turns off the loading popup shown while the launcher starts (on by default) |
 | `Exclude` | Folder names to skip |
 | `Tools` | Per-tool defaults by folder name (any `launcher.json` setting) |
 | `PrivateLock` | `true` turns on the private-tool lock (the Unlock/Lock button and Ctrl+Shift+U) |

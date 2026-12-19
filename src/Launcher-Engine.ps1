@@ -36,8 +36,8 @@
 #Requires -Version 5.1
 
 $script:EngineName    = 'Launcher Engine'
-$script:EngineVersion = '1.17'
-$script:EngineDate    = '2026-11-16'
+$script:EngineVersion = '1.18'
+$script:EngineDate    = '2026-12-19'
 
 # ---------------------------------------------------------------------------
 #  Home Tools folder picker (shared helper, v1.00)
@@ -64,7 +64,12 @@ $script:EngineDate    = '2026-11-16'
 #
 #  Canonical copy: E:\Created\_shared\Folder-Picker\Folder-Picker.ps1.
 #  Tools are single-file builds, so each tool carries its own copy of this block.
+#
+#  In the launcher the block sits inside Initialize-LauncherFolderDialog, called
+#  just before a folder window opens, so it isn't compiled at every start (that
+#  took about a quarter of a second before anything showed).
 # ---------------------------------------------------------------------------
+function Initialize-LauncherFolderDialog {
 if (-not ('HomeTools.FolderDialog' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
@@ -188,6 +193,7 @@ namespace HomeTools {
     }
 }
 '@
+}
 }
 
 
@@ -542,7 +548,8 @@ function Get-LauncherTools {
         foreach ($r in $PrivateRoots) { if ($r) { $scanList.Add(@{ Path = $r; Private = $true }) } }
     }
 
-    $tools = New-Object System.Collections.Generic.List[object]
+    # Every folder to read first, so the loading popup can count them off.
+    $folders = New-Object System.Collections.Generic.List[object]
     $seen = @{}
     foreach ($item in $scanList) {
         $root = $item.Path
@@ -551,25 +558,35 @@ function Get-LauncherTools {
             if ($dir.Name -match '^[_.]' -or $exclude -contains $dir.Name) { continue }
             if ($seen.ContainsKey($dir.FullName)) { continue }
             $seen[$dir.FullName] = $true
-            $entry = $null
-            if ($entries) { $entry = Get-LauncherValue @($entries) @($dir.Name) }
-            try {
-                $tool = Get-LauncherTool -ProjectPath $dir.FullName -ProfileEntry $entry -PrivateRoot:($item.Private)
-            } catch {
-                Write-Verbose "Skipped $($dir.FullName): $($_.Exception.Message)"
-                continue
-            }
-            if (-not $tool -or $tool.Hidden) { continue }
-            if ($UrlOverrides -and $tool.Mode -eq 'url') {
-                $own = [string](Get-LauncherValue @($UrlOverrides) @($dir.Name))
-                if ($own -match '^https?://') { $tool.Target = $own }
-            }
-            if ($tool.Private) {
-                if (-not $allowPrivate) { continue }
-                if (-not $tool.Category) { $tool.Category = $privateCategory }
-            }
-            $tools.Add($tool)
+            $folders.Add(@{ Dir = $dir; Private = $item.Private })
         }
+    }
+
+    $tools = New-Object System.Collections.Generic.List[object]
+    $done = 0
+    foreach ($f in $folders) {
+        $dir = $f.Dir
+        $done++
+        Update-LauncherSplash -Done $done -Total $folders.Count -Step ('Reading your apps' + [char]0x2026) `
+            -Detail ('{0} of {1}  {2}  {3}' -f $done, $folders.Count, [char]0x00B7, ($dir.Name -replace '-', ' '))
+        $entry = $null
+        if ($entries) { $entry = Get-LauncherValue @($entries) @($dir.Name) }
+        try {
+            $tool = Get-LauncherTool -ProjectPath $dir.FullName -ProfileEntry $entry -PrivateRoot:($f.Private)
+        } catch {
+            Write-Verbose "Skipped $($dir.FullName): $($_.Exception.Message)"
+            continue
+        }
+        if (-not $tool -or $tool.Hidden) { continue }
+        if ($UrlOverrides -and $tool.Mode -eq 'url') {
+            $own = [string](Get-LauncherValue @($UrlOverrides) @($dir.Name))
+            if ($own -match '^https?://') { $tool.Target = $own }
+        }
+        if ($tool.Private) {
+            if (-not $allowPrivate) { continue }
+            if (-not $tool.Category) { $tool.Category = $privateCategory }
+        }
+        $tools.Add($tool)
     }
     return $tools.ToArray()
 }
@@ -1565,6 +1582,7 @@ $(Get-LauncherScrollStyle)
     & $fill
     $list.Add_SelectionChanged({ $remove.IsEnabled = ($null -ne $list.SelectedItem); $remove.Opacity = if ($remove.IsEnabled) { 1 } else { 0.5 } })
     $dlg.FindName('AddButton').Add_Click({
+        Initialize-LauncherFolderDialog
         $pick = New-Object HomeTools.FolderDialog
         $pick.Description = 'Choose a folder that holds a docker-compose.yml (or compose.yaml).'
         $pick.ShowNewFolderButton = $false
@@ -1584,7 +1602,151 @@ $(Get-LauncherScrollStyle)
     return , $out.Value
 }
 
+# ---------------------------------------------------------------- loading popup
+# A small window in the launcher's own colours that shows while the launcher
+# starts: its logo and name, a progress bar and which app it is reading.
+# Start-Launcher opens it before it builds the main window and closes it once
+# the main window has drawn. Everything runs on the one UI thread, so each
+# update lets the popup repaint before the work carries on.
+# It never takes the focus (it stays on top instead), so the main window is the
+# one Windows brings to the front when it opens, as it was before the popup.
+# It has no title bar, so it never calls Set-LauncherTitleBar: a wrapper that
+# takes the first window it sees there as the main window (After Hours) isn't
+# fooled by it.
+$script:LauncherSplash = $null
+
+function Show-LauncherSplash {
+    <# Opens the loading popup. Logo and Icon are ImageSources (or $null). #>
+    param(
+        [string]$Title = 'Launcher',
+        [string]$Version = '',
+        [object]$Logo,
+        [object]$Icon,
+        [string]$Accent = '#252D63',
+        [string]$AccentText = '#FFFFFF',
+        [string]$Highlight = '#ED1C24',
+        [string]$Background = '#F3F4F7'
+    )
+    Close-LauncherSplash
+    $esc = { param($s) [Security.SecurityElement]::Escape([string]$s) }
+    $splashXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="$(& $esc $Title)" Width="440" SizeToContent="Height"
+        WindowStyle="None" ResizeMode="NoResize" WindowStartupLocation="CenterScreen" ShowInTaskbar="True"
+        ShowActivated="False" Topmost="True"
+        Background="$Background" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
+  <Border Background="$Background" BorderBrush="$Accent" BorderThickness="1">
+  <StackPanel>
+    <Border Background="$Accent" Padding="20,16">
+      <DockPanel>
+        <Border x:Name="LogoPlate" DockPanel.Dock="Left" Background="#FFFFFE" CornerRadius="6" Padding="6" Margin="0,0,14,0" VerticalAlignment="Center">
+          <Image x:Name="LogoImage" Height="40" RenderOptions.BitmapScalingMode="HighQuality"/>
+        </Border>
+        <StackPanel VerticalAlignment="Center">
+          <TextBlock x:Name="TitleText" Foreground="$AccentText" FontSize="20" FontWeight="SemiBold"/>
+          <TextBlock x:Name="VersionText" Foreground="$AccentText" Opacity="0.8" Margin="0,2,0,0"/>
+        </StackPanel>
+      </DockPanel>
+    </Border>
+    <StackPanel Margin="20,16,20,18">
+      <TextBlock x:Name="StepText" Foreground="#1F2430" FontWeight="SemiBold"/>
+      <Grid Height="8" Margin="0,10,0,8">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition x:Name="DoneColumn" Width="0*"/>
+          <ColumnDefinition x:Name="LeftColumn" Width="100*"/>
+        </Grid.ColumnDefinitions>
+        <Border Grid.ColumnSpan="2" Background="#E2E5EF" CornerRadius="4"/>
+        <Border Grid.Column="0" Background="$Highlight" CornerRadius="4"/>
+      </Grid>
+      <TextBlock x:Name="DetailText" Foreground="#5A6072" FontSize="12" TextTrimming="CharacterEllipsis" Text=" "/>
+    </StackPanel>
+  </StackPanel>
+  </Border>
+</Window>
+"@
+    try {
+        $win = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader ([xml](Convert-LauncherColour $splashXaml))))
+        $win.FindName('TitleText').Text = $Title
+        $verText = $win.FindName('VersionText')
+        if ($Version) { $verText.Text = "v$Version" } else { $verText.Visibility = 'Collapsed' }
+        if ($Logo) { $win.FindName('LogoImage').Source = $Logo } else { $win.FindName('LogoPlate').Visibility = 'Collapsed' }
+        if ($Icon) { $win.Icon = $Icon }
+        $script:LauncherSplash = @{
+            Window   = $win
+            Step     = $win.FindName('StepText')
+            Detail   = $win.FindName('DetailText')
+            Done     = $win.FindName('DoneColumn')
+            Left     = $win.FindName('LeftColumn')
+            ScanFrom = 10   # Get-LauncherTools fills the bar from here...
+            ScanTo   = 90   # ...to here, one step per app folder
+        }
+        $win.Show()
+        Update-LauncherSplash -Percent 3 -Step ('Getting ready' + [char]0x2026)
+    } catch {
+        Write-Verbose "No loading popup: $($_.Exception.Message)"
+        $script:LauncherSplash = $null
+    }
+}
+
+function Update-LauncherSplash {
+    <# Moves the loading popup on: Percent (0-100) or Done of Total (the app
+       folders read so far, mapped onto ScanFrom-ScanTo), the step and the small
+       line under the bar. Does nothing when the popup isn't open (F5, Unlock). #>
+    param(
+        [double]$Percent = -1,
+        [int]$Done = -1,
+        [int]$Total = 0,
+        [string]$Step,
+        [string]$Detail
+    )
+    $s = $script:LauncherSplash
+    if (-not $s) { return }
+    try {
+        if ($Done -ge 0 -and $Total -gt 0) { $Percent = $s.ScanFrom + ($s.ScanTo - $s.ScanFrom) * $Done / $Total }
+        if ($Step) { $s.Step.Text = $Step }
+        if ($PSBoundParameters.ContainsKey('Detail')) { $s.Detail.Text = if ($Detail) { $Detail } else { ' ' } }
+        if ($Percent -ge 0) {
+            $v = [Math]::Max(0, [Math]::Min(100, $Percent))
+            $s.Done.Width = New-Object System.Windows.GridLength($v, [System.Windows.GridUnitType]::Star)
+            $s.Left.Width = New-Object System.Windows.GridLength((100 - $v), [System.Windows.GridUnitType]::Star)
+        }
+        # The UI thread is busy until the main window opens: let the popup repaint now.
+        $s.Window.Dispatcher.Invoke([Action] {}, [System.Windows.Threading.DispatcherPriority]::Background)
+    } catch { Write-Verbose "Loading popup: $($_.Exception.Message)" }
+}
+
+function Close-LauncherSplash {
+    <# Closes the loading popup, if it's open. #>
+    $s = $script:LauncherSplash
+    $script:LauncherSplash = $null
+    if ($s) { try { $s.Window.Close() } catch { Write-Verbose "Loading popup: $($_.Exception.Message)" } }
+}
+
 function Start-Launcher {
+    <#
+    .SYNOPSIS
+        Shows the launcher window (with the loading popup while it starts).
+        Returns when it is closed. The parameters are Show-LauncherWindow's.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '',
+        Justification = 'Passed on whole through PSBoundParameters.')]
+    param(
+        [Parameter(Mandatory)][object]$LauncherProfile,
+        [Parameter(Mandatory)][string]$LauncherHome,
+        [string]$AppName = 'Launcher',
+        [string]$AppVersion = '',
+        [string]$AppDate = '',
+        [string]$AppCopyright = '',
+        [string]$AppNote = '',
+        [hashtable]$Assets = @{},
+        [string]$AssetPath
+    )
+    # The popup goes whatever happens, so an error message isn't left behind it.
+    try { Show-LauncherWindow @PSBoundParameters } finally { Close-LauncherSplash }
+}
+
+function Show-LauncherWindow {
     <#
     .SYNOPSIS
         Shows the launcher window. Returns when it is closed.
@@ -1661,6 +1823,24 @@ function Start-Launcher {
         $background = Get-ThemeColour 'DarkBackground' '#15171C'
         # White text on the accent stays white (the colour map would turn white into a dark tile colour)
         if ($accentText -eq '#FFFFFF') { $accentText = '#FEFEFE' }
+    }
+
+    # Images: embedded first, then the asset folder
+    function Get-ProfileImage([string]$Key) {
+        $file = [string](Get-LauncherValue @($p) @($Key))
+        if (-not $file) { return $null }
+        $b64 = if ($Assets.ContainsKey($file)) { $Assets[$file] } else { $null }
+        $path = if ($AssetPath) { Join-Path $AssetPath $file } else { $null }
+        return (Get-LauncherImage -Base64 $b64 -Path $path)
+    }
+    $logo = Get-ProfileImage 'Logo'
+    $winIcon = Get-ProfileImage 'Icon'
+
+    # The loading popup, while the window is built and the tools are read
+    # ("LoadingPopup": false in the profile turns it off).
+    if ([string](Get-LauncherValue @($p) @('LoadingPopup')) -ne 'false') {
+        Show-LauncherSplash -Title $title -Version $AppVersion -Logo $logo -Icon $winIcon `
+            -Accent $accent -AccentText $accentText -Highlight $highlight -Background $background
     }
 
     # ---------------------------------------------------------------- XAML
@@ -1882,17 +2062,7 @@ $(Get-LauncherScrollStyle)
     $window.Top  = $workArea.Top + [Math]::Max(0, ($workArea.Height - $window.Height) / 2)
     $window.Left = $workArea.Left + [Math]::Max(0, ($workArea.Width - $window.Width) / 2)
 
-    # Images: embedded first, then the asset folder
-    function Get-ProfileImage([string]$Key) {
-        $file = [string](Get-LauncherValue @($p) @($Key))
-        if (-not $file) { return $null }
-        $b64 = if ($Assets.ContainsKey($file)) { $Assets[$file] } else { $null }
-        $path = if ($AssetPath) { Join-Path $AssetPath $file } else { $null }
-        return (Get-LauncherImage -Base64 $b64 -Path $path)
-    }
-    $logo = Get-ProfileImage 'Logo'
     if ($logo) { $ui.LogoImage.Source = $logo } else { $ui.LogoPlate.Visibility = 'Collapsed' }
-    $winIcon = Get-ProfileImage 'Icon'
     if ($winIcon) { $window.Icon = $winIcon }
 
     $ui.TitleText.Text = $title
@@ -2614,6 +2784,7 @@ $(Get-LauncherScrollStyle)
         & $setStatus $(if ($state.View -eq 'List') { 'Showing the tools as a compact list.' } else { 'Showing the tools as tiles.' })
     })
     $ui.FolderButton.Add_Click({
+        Initialize-LauncherFolderDialog
         $dlg = New-Object HomeTools.FolderDialog
         $dlg.Description = "Choose the folder that holds the tool folders (each with Builds\ and Source\ inside)."
         $dlg.ShowNewFolderButton = $false
@@ -2726,7 +2897,11 @@ $(Get-LauncherScrollStyle)
         }
         elseif ($ctrl -and $e.Key -eq 'F') { $ui.SearchBox.Focus() | Out-Null; $ui.SearchBox.SelectAll(); $e.Handled = $true }
     })
-    $window.Add_ContentRendered({ $ui.SearchBox.Focus() | Out-Null })
+    $window.Add_ContentRendered({
+        # The window has drawn: the loading popup can go.
+        if ($script:LauncherSplash) { Close-LauncherSplash; [void]$window.Activate() }
+        $ui.SearchBox.Focus() | Out-Null
+    })
 
     if ($privateLock) {
         # Anything the person does in the window counts as activity.
@@ -2749,6 +2924,8 @@ $(Get-LauncherScrollStyle)
         })
     }
 
+    Update-LauncherSplash -Percent $script:LauncherSplash.ScanFrom -Step ('Finding your apps' + [char]0x2026) -Detail ''
     & $scan
+    Update-LauncherSplash -Percent 96 -Step ('Opening the window' + [char]0x2026) -Detail "$($state.Tools.Count) apps found"
     $window.ShowDialog() | Out-Null
 }
