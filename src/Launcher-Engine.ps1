@@ -18,7 +18,11 @@
       2. the profile's Tools entry  per-tool defaults kept in the profile
       3. launcher.json              in the project folder or in Source\
     plus Source\CHANGELOG.md (version and date), Source\README.md (tagline)
-    and Source\.git\config (repo link). Nothing is fetched from the internet.
+    and Source\.git\config (repo link). Nothing is fetched from the internet,
+    unless the optional "newer version on GitHub" check is turned on (a profile
+    with "UpdateCheck": true shows an Updates button; it stays off on each PC
+    until pressed, settings "UpdateCheck"): then each public app's latest GitHub
+    release is asked for at most once a day (see Invoke-LauncherUpdateCheck).
 
     Private tools (the profile's PrivateRoots, e.g. E:\Created\Private\, or any
     tool flagged "Private": true) stay hidden until they are unlocked with
@@ -36,8 +40,8 @@
 #Requires -Version 5.1
 
 $script:EngineName    = 'Launcher Engine'
-$script:EngineVersion = '1.18'
-$script:EngineDate    = '2026-12-19'
+$script:EngineVersion = '1.19'
+$script:EngineDate    = '2026-12-26'
 
 # ---------------------------------------------------------------------------
 #  Home Tools folder picker (shared helper, v1.00)
@@ -418,6 +422,7 @@ function Get-LauncherTool {
         IconPath     = $null
         HelpPath     = $null
         RepoUrl      = $null
+        GitHubRepo   = $null
         ReadmePath   = $null
         Warning      = $null
         TargetSet    = $false
@@ -514,6 +519,12 @@ function Get-LauncherTool {
 
     $repo = [string](Get-LauncherValue @($ProfileEntry, $launcher) @('Repo', 'RepoUrl'))
     $tool.RepoUrl = if ($repo) { $repo } else { Get-GitRemoteUrl $sourcePath }
+
+    # GitHub "owner/repo" for the optional newer-version check: "GitHubRepo" or "Repo"
+    # in launcher.json / build.json, else the repo link above (its git origin).
+    $tool.GitHubRepo = Get-LauncherGitHubRepo ([string](Get-LauncherValue $layers @('GitHubRepo', 'Repo', 'RepoUrl')))
+    if (-not $tool.GitHubRepo) { $tool.GitHubRepo = Get-LauncherGitHubRepo $tool.RepoUrl }
+    if (-not $tool.RepoUrl -and $tool.GitHubRepo) { $tool.RepoUrl = "https://github.com/$($tool.GitHubRepo)" }
 
     return [pscustomobject]$tool
 }
@@ -903,6 +914,214 @@ function Save-LauncherSettings {
     } catch {
         Write-Verbose "Couldn't save settings to ${Path}: $($_.Exception.Message)"
     }
+}
+
+function Write-LauncherLog {
+    <# One dated line in launcher.log, beside settings.json. Kept small: past
+       256 KB the older half is dropped. Never throws. #>
+    param([string]$Path, [string]$Text)
+    if (-not $Path) { return }
+    try {
+        $dir = Split-Path -Parent $Path
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        if ((Test-Path -LiteralPath $Path -PathType Leaf) -and (Get-Item -LiteralPath $Path).Length -gt 256KB) {
+            $keep = @(Get-Content -LiteralPath $Path -Encoding UTF8)
+            Set-Content -LiteralPath $Path -Value $keep[[int]($keep.Count / 2)..($keep.Count - 1)] -Encoding UTF8
+        }
+        Add-Content -LiteralPath $Path -Value ('{0:yyyy-MM-dd HH:mm:ss}  {1}' -f (Get-Date), $Text) -Encoding UTF8
+    } catch {
+        Write-Verbose "Couldn't write to the log ${Path}: $($_.Exception.Message)"
+    }
+}
+
+# ===========================================================================
+#  Newer versions on GitHub (optional, off by default: settings "UpdateCheck")
+# ===========================================================================
+#  For each app with a GitHub repo, asks GitHub's public API for the repo's
+#  latest release, at most once a day per repo, and remembers the answers in
+#  update-check.json beside settings.json. Plain unauthenticated GETs with a
+#  generic User-Agent: no token, no cookies, nothing about the PC. Private
+#  repos answer 404 and are skipped quietly; a 403 (GitHub's limit of 60 an
+#  hour) stops the round and nothing more is asked until GitHub's limit resets.
+#  LAUNCHER_GITHUB_API sets another API address (the tests' stand-in server).
+
+$script:LauncherUpdateTimeoutMs = 15000
+$script:LauncherUpdateHours     = 24
+
+function Get-LauncherGitHubRepo {
+    <# "owner/repo" from a GitHub link (https://github.com/owner/repo, with or
+       without .git) or from "owner/repo" itself. $null for anything else. #>
+    param([string]$Text)
+    if (-not $Text) { return $null }
+    $t = $Text.Trim() -replace '\.git$', '' -replace '/+$', ''
+    if ($t -match '^(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$') { return "$($Matches[1])/$($Matches[2])" }
+    if ($t -match '^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$') { return "$($Matches[1])/$($Matches[2])" }
+    return $null
+}
+
+function Get-LauncherApiBase {
+    $base = [string]$env:LAUNCHER_GITHUB_API
+    if ($base -notmatch '^https?://') { $base = 'https://api.github.com' }
+    return $base.TrimEnd('/')
+}
+
+function Get-LauncherLatestRelease {
+    <# Asks GitHub for one repo's latest release. Returns
+         @{ Result = 'ok';      Version = '1.27'; Tag = 'v1.27'; Url = <release page> }
+         @{ Result = 'missing' }   404: private, renamed or no releases yet
+         @{ Result = 'limited'; Until = <DateTime> }   403/429: GitHub's hourly limit
+         @{ Result = 'failed';  Message = '...' }      no answer in time, no network...
+       Never throws. #>
+    param(
+        [Parameter(Mandatory)][string]$Repo,
+        [string]$ApiBase = (Get-LauncherApiBase),
+        [int]$TimeoutMs = $script:LauncherUpdateTimeoutMs,
+        [string]$UserAgent = 'Home-Launcher',
+        [hashtable]$Shared
+    )
+    $url = '{0}/repos/{1}/releases/latest' -f $ApiBase.TrimEnd('/'), $Repo
+    $response = $null
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($url)
+        $req.Method = 'GET'
+        $req.Timeout = $TimeoutMs
+        $req.ReadWriteTimeout = $TimeoutMs
+        $req.UserAgent = $UserAgent
+        $req.Accept = 'application/vnd.github+json'
+        $req.UseDefaultCredentials = $false
+        $req.PreAuthenticate = $false
+        if ($Shared) { $Shared.Request = $req }   # so a closing window can call Abort()
+        $response = $req.GetResponse()
+        $reader = New-Object System.IO.StreamReader ($response.GetResponseStream(), [Text.Encoding]::UTF8)
+        $body = $reader.ReadToEnd()
+        $reader.Dispose()
+        $json = $body | ConvertFrom-Json
+        $tag = [string]$json.tag_name
+        if ($tag -notmatch '(\d+\.\d+)') { return @{ Result = 'failed'; Message = "the latest release's tag ($tag) has no version number" } }
+        $version = $Matches[1]
+        $page = [string]$json.html_url
+        if ($page -notmatch '^https://github\.com/') { $page = "https://github.com/$Repo/releases/tag/$([Uri]::EscapeDataString($tag))" }
+        return @{ Result = 'ok'; Version = $version; Tag = $tag; Url = $page }
+    } catch [System.Net.WebException] {
+        $ex = $_.Exception
+        if ($ex.Response) {
+            $code = [int]$ex.Response.StatusCode
+            $reset = $ex.Response.Headers['X-RateLimit-Reset']
+            $ex.Response.Close()
+            if ($code -eq 404) { return @{ Result = 'missing' } }
+            if ($code -eq 403 -or $code -eq 429) {
+                $until = (Get-Date).AddHours(1)
+                if ("$reset" -match '^\d+$') {
+                    $until = [DateTimeOffset]::FromUnixTimeSeconds([long]$reset).LocalDateTime.AddMinutes(1)
+                }
+                return @{ Result = 'limited'; Until = $until; Message = "GitHub answered $code" }
+            }
+            return @{ Result = 'failed'; Message = "GitHub answered $code" }
+        }
+        if ($ex.Status -eq [System.Net.WebExceptionStatus]::Timeout) {
+            return @{ Result = 'failed'; Message = "no answer within $([Math]::Round($TimeoutMs / 1000)) s" }
+        }
+        return @{ Result = 'failed'; Message = $ex.Message }
+    } catch {
+        return @{ Result = 'failed'; Message = $_.Exception.Message }
+    } finally {
+        if ($response) { $response.Close() }
+    }
+}
+
+function Read-LauncherUpdateCache {
+    <# update-check.json as @{ Repos = @{ 'owner/repo' = @{ When; Result; Version; Url } }; LimitedUntil } #>
+    param([string]$Path)
+    $cache = @{ Repos = @{}; LimitedUntil = $null }
+    $obj = Read-LauncherJson $Path
+    if (-not $obj) { return $cache }
+    if ($obj.LimitedUntil) { $cache.LimitedUntil = [string]$obj.LimitedUntil }
+    if ($obj.Repos) {
+        foreach ($prop in $obj.Repos.PSObject.Properties) {
+            $v = $prop.Value
+            $cache.Repos[$prop.Name] = @{ When = [string]$v.When; Result = [string]$v.Result; Version = [string]$v.Version; Url = [string]$v.Url }
+        }
+    }
+    return $cache
+}
+
+function Save-LauncherUpdateCache {
+    param([string]$Path, [hashtable]$Cache)
+    try {
+        $dir = Split-Path -Parent $Path
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        # Written beside it and then swapped in, so the window never reads half a file.
+        $temp = "$Path.new"
+        $Cache | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $temp -Encoding UTF8
+        Move-Item -LiteralPath $temp -Destination $Path -Force
+    } catch {
+        Write-Verbose "Couldn't save the update check to ${Path}: $($_.Exception.Message)"
+    }
+}
+
+function ConvertFrom-LauncherStamp {
+    # The round-trip date text kept in update-check.json, or $null.
+    param([string]$Text)
+    if (-not $Text) { return $null }
+    try { return [DateTime]::Parse($Text, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToLocalTime() }
+    catch { return $null }
+}
+
+function Invoke-LauncherUpdateCheck {
+    <# Checks each repo that hasn't been checked in the last day (and none at
+       all while GitHub's limit is in force), saves the answers in the cache
+       file and returns the cache. Stops at the first 403. One log line per
+       repo that couldn't be checked; private repos (404) are left out of the
+       log. Returns @{ Cache; Asked } (Asked = how many requests were made). #>
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Repos,
+        [Parameter(Mandatory)][string]$CachePath,
+        [string]$LogPath,
+        [string]$ApiBase = (Get-LauncherApiBase),
+        [int]$TimeoutMs = $script:LauncherUpdateTimeoutMs,
+        [string]$UserAgent = 'Home-Launcher',
+        [DateTime]$Now = (Get-Date),
+        [hashtable]$Shared   # synchronized: Stop = $true ends the round; Request is the one in progress
+    )
+    $cache = Read-LauncherUpdateCache $CachePath
+    $asked = 0
+    $limitedUntil = ConvertFrom-LauncherStamp $cache.LimitedUntil
+    if ($limitedUntil -and $limitedUntil -gt $Now) { return @{ Cache = $cache; Asked = 0 } }
+    $cache.LimitedUntil = $null
+    foreach ($repo in @($Repos | Where-Object { $_ } | Sort-Object -Unique)) {
+        if ($Shared -and $Shared.Stop) { break }
+        $old = $cache.Repos[$repo]
+        $when = if ($old) { ConvertFrom-LauncherStamp $old.When } else { $null }
+        if ($when -and ($Now - $when).TotalHours -lt $script:LauncherUpdateHours -and $when -le $Now) { continue }
+        $asked++
+        $r = Get-LauncherLatestRelease -Repo $repo -ApiBase $ApiBase -TimeoutMs $TimeoutMs -UserAgent $UserAgent -Shared $Shared
+        if ($Shared -and $Shared.Stop) { break }   # stopped part-way: that answer isn't kept
+        if ($r.Result -eq 'limited') {
+            $cache.LimitedUntil = $r.Until.ToUniversalTime().ToString('o')
+            Write-LauncherLog $LogPath ("Update check: GitHub's limit for checks without an account was reached at {0} ({1}); no more checks until {2:HH:mm}." -f $repo, $r.Message, $r.Until)
+            break
+        }
+        $entry = @{ When = $Now.ToUniversalTime().ToString('o'); Result = $r.Result; Version = [string]$r.Version; Url = [string]$r.Url }
+        if ($r.Result -eq 'failed') { Write-LauncherLog $LogPath "Update check: couldn't check ${repo}: $($r.Message)" }
+        $cache.Repos[$repo] = $entry
+        Save-LauncherUpdateCache -Path $CachePath -Cache $cache   # after each one, so the window can show it straight away
+    }
+    Save-LauncherUpdateCache -Path $CachePath -Cache $cache
+    return @{ Cache = $cache; Asked = $asked }
+}
+
+function Get-LauncherUpdateFor {
+    <# The cache entry for a tool when GitHub has a newer version than the one
+       installed (its newest build, else its CHANGELOG), else $null. #>
+    param([object]$Tool, [hashtable]$Cache)
+    if (-not $Tool -or -not $Cache -or -not $Tool.GitHubRepo) { return $null }
+    $entry = $Cache.Repos[$Tool.GitHubRepo]
+    if (-not $entry -or $entry.Result -ne 'ok') { return $null }
+    $have = if ($Tool.BuildVersion) { $Tool.BuildVersion } else { $Tool.Version }
+    $haveV = ConvertTo-LauncherVersion $have
+    $newV = ConvertTo-LauncherVersion $entry.Version
+    if (-not $haveV -or -not $newV -or $newV -le $haveV) { return $null }
+    return $entry
 }
 
 # ===========================================================================
@@ -2014,6 +2233,8 @@ $(Get-LauncherScrollStyle)
                   ToolTip="Show the tools as tiles or as a compact list"/>
           <Button x:Name="ComposeButton" Style="{StaticResource QuietButton}" Margin="8,0,0,0" Content="Compose folders..." Visibility="Collapsed"
                   ToolTip="Folders with your Docker compose files, so Start it can start a web app that has no container yet"/>
+          <Button x:Name="UpdateButton" Style="{StaticResource QuietButton}" Margin="8,0,0,0" Content="Updates: Off"
+                  ToolTip="Look on GitHub, once a day, for newer versions of your apps (off until you turn it on)"/>
           <Button x:Name="FolderButton" Style="{StaticResource QuietButton}" Margin="8,0,0,0" Content="Tools folder..."
                   ToolTip="Choose the folder the launcher looks in for tools"/>
           <Button x:Name="RefreshButton" Style="{StaticResource QuietButton}" Margin="8,0,0,0" Content="Refresh"
@@ -2046,7 +2267,7 @@ $(Get-LauncherScrollStyle)
     $window.Add_SourceInitialized({ Set-LauncherTitleBar $this })
     $ui = @{}
     foreach ($n in 'LogoPlate', 'LogoImage', 'TitleText', 'SubtitleText', 'PasswordButton', 'LockButton', 'LookButton', 'HelpButton', 'AboutButton', 'ExitButton', 'SearchBox', 'SearchHint', 'SearchClear',
-                   'ViewButton', 'ComposeButton', 'FolderButton', 'RefreshButton', 'EmptyText', 'ToolPanel', 'StatusText', 'TabBar', 'TabPanel') {
+                   'ViewButton', 'ComposeButton', 'UpdateButton', 'FolderButton', 'RefreshButton', 'EmptyText', 'ToolPanel', 'StatusText', 'TabBar', 'TabPanel') {
         $ui[$n] = $window.FindName($n)
     }
 
@@ -2091,6 +2312,19 @@ $(Get-LauncherScrollStyle)
     $state.Collapsed = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($c in @($settings['Collapsed'])) { if ($c) { $null = $state.Collapsed.Add([string]$c) } }
     $state.Tab = [string]$settings['Tab']
+
+    # Newer versions on GitHub: only for launchers whose profile has "UpdateCheck": true (it shows
+    # the Updates button), and then off on each PC until settings "UpdateCheck" is true (that button).
+    # A launcher of private tools leaves it out, so their repo names are never sent anywhere.
+    $updateAllowed = ConvertTo-LauncherBool (Get-LauncherValue @($p) @('UpdateCheck'))
+    $dataDir = Split-Path -Parent $settingsPath
+    $updateCachePath = Join-Path $dataDir 'update-check.json'
+    $logPath = Join-Path $dataDir 'launcher.log'
+    $updateAgent = ($AppName -replace '[^A-Za-z0-9]+', '-').Trim('-')
+    if (-not $updateAgent) { $updateAgent = 'Launcher' }
+    $state.UpdateOn = $updateAllowed -and (ConvertTo-LauncherBool $settings['UpdateCheck'])
+    $state.UpdateCache = if ($state.UpdateOn) { Read-LauncherUpdateCache $updateCachePath } else { $null }
+    $state.UpdateJob = $null
 
     # ------------------------------------------------------------ helpers
     $setStatus = {
@@ -2273,6 +2507,37 @@ $(Get-LauncherScrollStyle)
         return $badge
     }
 
+    # "v1.27 available": a small badge when GitHub has a newer release; a click opens its page.
+    $newUpdateBadge = {
+        param([object]$Tool)
+        if (-not $state.UpdateOn -or $Tool.Private) { return $null }
+        $entry = Get-LauncherUpdateFor -Tool $Tool -Cache $state.UpdateCache
+        if (-not $entry) { return $null }
+        $have = if ($Tool.BuildVersion) { $Tool.BuildVersion } else { $Tool.Version }
+        $pill = New-Object System.Windows.Controls.Border
+        $pill.Background = $brushHighlight
+        $pill.CornerRadius = 8
+        $pill.Padding = '7,1,7,2'
+        $pill.HorizontalAlignment = 'Left'
+        $pill.VerticalAlignment = 'Center'
+        $pill.Cursor = [System.Windows.Input.Cursors]::Hand
+        $pill.Tag = [string]$entry.Url
+        $pill.ToolTip = "A newer version is on GitHub: v$($entry.Version) (this PC has v$have).`nClick to open the release page.`n$($entry.Url)"
+        $pillText = New-Object System.Windows.Controls.TextBlock
+        $pillText.Text = "v$($entry.Version) available"
+        $pillText.FontSize = 11; $pillText.FontWeight = 'SemiBold'
+        $pillText.Foreground = [System.Windows.Media.Brushes]::White
+        $pill.Child = $pillText
+        $pill.Add_MouseLeftButtonUp({
+            param($s, $e)
+            $e.Handled = $true
+            try {
+                if ([string]$s.Tag -match '^https?://') { Open-LauncherPath ([string]$s.Tag) }
+            } catch { & $showError "Couldn't open the release page: $($_.Exception.Message)" }
+        })
+        return $pill
+    }
+
     $newTile = {
         param([object]$Tool)
         $border = New-Object System.Windows.Controls.Border
@@ -2330,6 +2595,8 @@ $(Get-LauncherScrollStyle)
         $meta.Margin = '0,2,0,0'
         $meta.TextTrimming = 'CharacterEllipsis'
         $names.Children.Add($meta) | Out-Null
+        $updateBadge = & $newUpdateBadge $Tool
+        if ($updateBadge) { $updateBadge.Margin = '0,4,0,0'; $names.Children.Add($updateBadge) | Out-Null }
         $top.Children.Add($names) | Out-Null
         $stack.Children.Add($top) | Out-Null
 
@@ -2445,6 +2712,12 @@ $(Get-LauncherScrollStyle)
         }
         [System.Windows.Controls.DockPanel]::SetDock($buttons, 'Right')
         $dock.Children.Add($buttons) | Out-Null
+        $updateBadge = & $newUpdateBadge $Tool
+        if ($updateBadge) {
+            $updateBadge.Margin = '8,0,0,0'
+            [System.Windows.Controls.DockPanel]::SetDock($updateBadge, 'Right')
+            $dock.Children.Add($updateBadge) | Out-Null
+        }
 
         $grid = New-Object System.Windows.Controls.Grid
         $grid.VerticalAlignment = 'Center'
@@ -2802,6 +3075,99 @@ $(Get-LauncherScrollStyle)
         Save-LauncherSettings -Path $settingsPath -Settings $settings
         & $setStatus $(if (@($now).Count) { "Compose folders saved: $(@($now) -join '; ')." } else { 'No compose folders now.' })
     })
+    # --------------------------------------------- newer versions on GitHub
+    # The check runs in a background runspace (each request can take up to 15 s), so the
+    # window never waits for it. The runspace gets copies of the few functions it needs.
+    $updateFunctions = 'Write-LauncherLog', 'Get-LauncherApiBase', 'Get-LauncherLatestRelease', 'Read-LauncherJson',
+                       'Read-LauncherUpdateCache', 'Save-LauncherUpdateCache', 'ConvertFrom-LauncherStamp', 'Invoke-LauncherUpdateCheck'
+    $countNewer = { @($state.Tools | Where-Object { -not $_.Private -and (Get-LauncherUpdateFor -Tool $_ -Cache $state.UpdateCache) }).Count }
+    $updateTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $updateTimer.Interval = [TimeSpan]::FromMilliseconds(500)
+    $updateTimer.Add_Tick({
+        $job = $state.UpdateJob
+        if (-not $job) { return }
+        if (-not $job.Handle.IsCompleted) {
+            # Still checking: show what's been found so far, at most every 3 seconds.
+            if (((Get-Date) - $job.Shown).TotalSeconds -lt 3) { return }
+            $job.Shown = Get-Date
+            $stamp = try { (Get-Item -LiteralPath $updateCachePath -ErrorAction Stop).LastWriteTimeUtc } catch { $null }
+            if ($stamp -and $stamp -ne $job.Stamp) {
+                $job.Stamp = $stamp
+                $state.UpdateCache = Read-LauncherUpdateCache $updateCachePath
+                & $render
+            }
+            return
+        }
+        $updateTimer.Stop()
+        $state.UpdateJob = $null
+        $asked = 0
+        try {
+            $out = @($job.Shell.EndInvoke($job.Handle))
+            if ($out.Count) { $asked = [int]$out[-1] }
+            foreach ($err in @($job.Shell.Streams.Error)) { Write-LauncherLog $logPath "Update check: $($err.Exception.Message)" }
+        } catch {
+            Write-LauncherLog $logPath "Update check stopped: $($_.Exception.Message)"
+        } finally { $job.Shell.Dispose() }
+        if (-not $state.UpdateOn) { return }
+        $state.UpdateCache = Read-LauncherUpdateCache $updateCachePath
+        & $render
+        $newer = & $countNewer
+        $what = if ($newer -eq 1) { '1 app has a newer version' } elseif ($newer) { "$newer apps have a newer version" } else { 'nothing newer' }
+        if ($asked -gt 0) { & $setStatus ("Looked on GitHub at {0:HH:mm}: {1}." -f (Get-Date), $what) }
+    })
+    $startUpdateCheck = {
+        if (-not $state.UpdateOn -or $state.UpdateJob) { return }
+        $repos = @($state.Tools | Where-Object { $_.GitHubRepo -and -not $_.Private } | ForEach-Object { $_.GitHubRepo } | Sort-Object -Unique)
+        if ($repos.Count -eq 0) { return }
+        $defs = foreach ($n in $updateFunctions) { "function $n {`n$((Get-Item -LiteralPath "function:$n").ScriptBlock)`n}" }
+        $code = "param(`$Repos, `$CachePath, `$LogPath, `$ApiBase, `$UserAgent, `$TimeoutMs, `$Hours, `$Shared)`n" + ($defs -join "`n") + @'
+
+$script:LauncherUpdateTimeoutMs = $TimeoutMs
+$script:LauncherUpdateHours = $Hours
+$r = Invoke-LauncherUpdateCheck -Repos $Repos -CachePath $CachePath -LogPath $LogPath -ApiBase $ApiBase -UserAgent $UserAgent -TimeoutMs $TimeoutMs -Shared $Shared
+$r.Asked
+'@
+        $shared = [hashtable]::Synchronized(@{ Stop = $false; Request = $null })
+        $shell = [powershell]::Create()
+        $null = $shell.AddScript($code).AddArgument($repos).AddArgument($updateCachePath).AddArgument($logPath).
+            AddArgument((Get-LauncherApiBase)).AddArgument($updateAgent).AddArgument($script:LauncherUpdateTimeoutMs).AddArgument($script:LauncherUpdateHours).AddArgument($shared)
+        $state.UpdateJob = @{ Shell = $shell; Handle = $shell.BeginInvoke(); Shown = Get-Date; Stamp = $null; Shared = $shared }
+        $updateTimer.Start()
+    }
+    $setUpdateText = {
+        $ui.UpdateButton.Content = if ($state.UpdateOn) { 'Updates: On' } else { 'Updates: Off' }
+        $ui.UpdateButton.ToolTip = if ($state.UpdateOn) { 'Looking on GitHub once a day for newer versions of your apps. Click to stop.' } else { 'Look on GitHub, once a day, for newer versions of your apps (off until you turn it on)' }
+    }
+    if ($updateAllowed) { & $setUpdateText } else { $ui.UpdateButton.Visibility = 'Collapsed' }
+    $ui.UpdateButton.Add_Click({
+        $state.UpdateOn = -not $state.UpdateOn
+        $settings['UpdateCheck'] = $state.UpdateOn
+        Save-LauncherSettings -Path $settingsPath -Settings $settings
+        & $setUpdateText
+        if ($state.UpdateOn) {
+            $state.UpdateCache = Read-LauncherUpdateCache $updateCachePath
+            & $render
+            & $setStatus 'Looking on GitHub for newer versions of your apps (once a day)...'
+            & $startUpdateCheck
+        } else {
+            & $render
+            & $setStatus 'No longer looking on GitHub for newer versions.'
+        }
+    })
+    $window.Add_Closing({
+        # A check still running is simply dropped; what it found so far is already saved.
+        $job = $state.UpdateJob
+        if ($job) {
+            $updateTimer.Stop()
+            # Abort the request in progress and BeginStop (not Stop), so a request waiting on
+            # GitHub doesn't keep the launcher running for up to 15 s after its window has gone.
+            $job.Shared.Stop = $true
+            try { if ($job.Shared.Request) { $job.Shared.Request.Abort() } } catch { Write-Verbose "Update check request not aborted: $($_.Exception.Message)" }
+            try { $null = $job.Shell.BeginStop($null, $null) } catch { Write-Verbose "Update check not stopped cleanly: $($_.Exception.Message)" }
+            $state.UpdateJob = $null
+        }
+    })
+
     $ui.LockButton.Add_Click({ if ($state.Unlocked) { & $lock 'manual' } else { & $unlock } })
     & $showUnlocked $false
     $ui.PasswordButton.Add_Click({
@@ -2868,6 +3234,11 @@ $(Get-LauncherScrollStyle)
             'The tools folder',
             "    Tools folder... chooses where the launcher looks; Refresh (F5) looks again after you add or build a tool."
         )
+        if ($updateAllowed) {
+            $lines += @('', 'Newer versions on GitHub',
+                "    Updates: Off / On (off to start with) turns on a check for newer versions. While it's on, the launcher asks GitHub, at most once a day for each app, for the newest release of the app's GitHub repo (from its launcher.json, build.json or git link). When it's newer than the version on this PC, the tile shows a small 'v1.xx available' badge; click the badge to open the release page.",
+                "    Only GitHub's public release list is read: no account, password or details about this PC are sent. Private repos and apps without a repo are skipped. If GitHub is slow (15 seconds) or says too many checks for now, the launcher tries again later and notes it in launcher.log, beside settings.json. The answers are kept in update-check.json in the same folder.")
+        }
         # Private tools are only explained once they're unlocked, so the Help gives nothing away.
         if ($privateLock -and $state.Unlocked) {
             $lines += @('', 'Private tools',
@@ -2901,6 +3272,7 @@ $(Get-LauncherScrollStyle)
         # The window has drawn: the loading popup can go.
         if ($script:LauncherSplash) { Close-LauncherSplash; [void]$window.Activate() }
         $ui.SearchBox.Focus() | Out-Null
+        & $startUpdateCheck   # only when Updates is on; anything checked today comes from the cache
     })
 
     if ($privateLock) {

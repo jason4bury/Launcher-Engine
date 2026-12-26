@@ -6,6 +6,24 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.19] - 2026-12-26
+### Added
+- **Newer version on GitHub (optional, off to start with).** An **Updates: Off** button next to View turns it on.
+  While it's on, the launcher asks GitHub, at most once a day for each app, for the newest release of the app's
+  GitHub repo, and when that's newer than the version on this PC the tile (or list row) shows a small
+  **v1.xx available** badge; click it to open the release page. Handy on the PCs that got the Home tools from the kit.
+- The repo comes from `GitHubRepo` or `Repo` in the app's `launcher.json` or `build.json` (`owner/repo` or a
+  GitHub link), else from its git `origin`.
+- Nothing personal is sent: a plain request with no account, token or cookie, and a User-Agent that is just the
+  launcher's name. Private tools aren't checked, and private repos are skipped quietly. Each request gives up after
+  15 seconds. If GitHub says there have been too many checks for now, the launcher stops and waits until GitHub's
+  limit resets, and writes one line in `launcher.log`. The answers are kept in `update-check.json`; both files
+  are beside `settings.json`.
+- The check runs in the background, so the window never waits for it.
+- Only launchers whose profile has `"UpdateCheck": true` show the button (the Home Launcher does), so a launcher of
+  private tools, such as After Hours, never sends their repo names anywhere. `LAUNCHER_GITHUB_API` points the check at another address
+  (the tests use a made-up GitHub on this PC).
+
 ## [1.18] - 2026-12-19
 ### Added
 - **A loading popup at startup.** While the launcher reads its tools and builds its window, a small popup in the

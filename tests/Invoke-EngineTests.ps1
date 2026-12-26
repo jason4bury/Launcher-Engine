@@ -269,6 +269,128 @@ try {
     Assert-Equal (Test-LauncherVaultOpen $vault) $false 'a plain folder is not an open vault'
     Assert-Equal ((Invoke-LauncherVault -Action Unlock -Vault $vault -Password $pw).Result) 'failed' 'no vault file: nothing is attempted'
 
+    Write-Host 'Newer versions on GitHub (a made-up GitHub on this PC, never the real one)'
+    Assert-Equal (Get-LauncherGitHubRepo 'https://github.com/someone/Alpha-Tool') 'someone/Alpha-Tool' 'owner/repo from a GitHub link'
+    Assert-Equal (Get-LauncherGitHubRepo 'someone/Alpha-Tool.git') 'someone/Alpha-Tool' 'owner/repo given as it is'
+    Assert-Equal (Get-LauncherGitHubRepo 'https://gitlab.com/someone/x') '' 'not GitHub: no repo'
+    Assert-Equal $ta.GitHubRepo 'someone/Alpha-Tool' 'repo from the git origin'
+    $z = Join-Path $root 'Zeta-Tool'
+    New-TestFile (Join-Path $z 'Source\build.json') '{ "AppName": "Zeta Tool", "Repo": "someone/Zeta-Tool" }'
+    New-TestFile (Join-Path $z 'Source\CHANGELOG.md') "## [1.05] - 2026-11-07`n"
+    New-TestFile (Join-Path $z 'Builds\Zeta Tool v1.05.exe') 'x'
+    $tz = Get-LauncherTool -ProjectPath $z
+    Assert-Equal $tz.GitHubRepo 'someone/Zeta-Tool' 'repo from build.json (no git folder, as on a kit PC)'
+    Assert-Equal $tz.RepoUrl 'https://github.com/someone/Zeta-Tool' 'and a GitHub link made from it'
+    $tzl = Get-LauncherTool -ProjectPath $z -ProfileEntry ('{ "GitHubRepo": "other/Zeta" }' | ConvertFrom-Json)
+    Assert-Equal $tzl.GitHubRepo 'other/Zeta' 'GitHubRepo wins over Repo'
+    Assert-Equal ($null -ne (Get-Command Get-LauncherLatestRelease).Parameters['TimeoutMs'] -and $script:LauncherUpdateTimeoutMs -eq 15000) $true 'each request has a 15 s time limit'
+
+    # Stand-in GitHub API: answers by repo name, writes down every request it gets.
+    $gh = New-Object System.Net.Sockets.TcpListener ([System.Net.IPAddress]::Loopback, 0)
+    $gh.Start()
+    $ghPort = $gh.LocalEndpoint.Port
+    $seen = [hashtable]::Synchronized(@{ Requests = (New-Object System.Collections.ArrayList) })
+    $ghServer = [powershell]::Create().AddScript({
+        param($Listener, $Seen)
+        $held = New-Object System.Collections.ArrayList
+        while ($true) {
+            try { $client = $Listener.AcceptTcpClient() } catch { break }   # the test stops the listener when done
+            $stream = $client.GetStream()
+            $reader = New-Object System.IO.StreamReader $stream
+            $line = $reader.ReadLine()
+            $headers = New-Object System.Collections.ArrayList
+            while ($h = $reader.ReadLine()) { [void]$headers.Add($h) }
+            [void]$Seen.Requests.Add(@{ Line = $line; Headers = @($headers) })
+            $extra = ''
+            if ($line -match '/repos/someone/(newer|newer-two)/') {
+                $status = '200 OK'; $body = '{"tag_name":"v1.27","html_url":"https://github.com/someone/newer/releases/tag/v1.27"}'
+            } elseif ($line -match '/repos/someone/same/') {
+                $status = '200 OK'; $body = '{"tag_name":"v1.26","html_url":"https://github.com/someone/same/releases/tag/v1.26"}'
+            } elseif ($line -match '/repos/someone/limited/') {
+                $status = '403 Forbidden'; $body = '{"message":"API rate limit exceeded"}'
+                $extra = "X-RateLimit-Remaining: 0`r`nX-RateLimit-Reset: $([DateTimeOffset]::UtcNow.AddMinutes(30).ToUnixTimeSeconds())`r`n"
+            } elseif ($line -match '/repos/someone/slow/') {
+                [void]$held.Add($client); continue   # never answers
+            } else {
+                $status = '404 Not Found'; $body = '{"message":"Not Found"}'
+            }
+            $bytes = [Text.Encoding]::UTF8.GetBytes("HTTP/1.1 $status`r`nContent-Type: application/json`r`n$($extra)Content-Length: $([Text.Encoding]::UTF8.GetByteCount($body))`r`nConnection: close`r`n`r`n$body")
+            $stream.Write($bytes, 0, $bytes.Length); $stream.Flush(); $client.Close()
+        }
+        foreach ($c in $held) { $c.Close() }
+    }).AddArgument($gh).AddArgument($seen)
+    $ghRun = $ghServer.BeginInvoke()
+    $env:LAUNCHER_GITHUB_API = "http://127.0.0.1:$ghPort"
+    try {
+        Assert-Equal (Get-LauncherApiBase) "http://127.0.0.1:$ghPort" 'LAUNCHER_GITHUB_API points the check at the stand-in'
+        $rNew = Get-LauncherLatestRelease -Repo 'someone/newer'
+        Assert-Equal "$($rNew.Result) $($rNew.Version)" 'ok 1.27' 'newer: the latest release is read'
+        Assert-Equal $rNew.Url 'https://github.com/someone/newer/releases/tag/v1.27' 'newer: the release page link'
+        Assert-Equal "$((Get-LauncherLatestRelease -Repo 'someone/same').Version)" '1.26' 'same: version read'
+        Assert-Equal ((Get-LauncherLatestRelease -Repo 'someone/private').Result) 'missing' 'private (404): skipped'
+        $rLim = Get-LauncherLatestRelease -Repo 'someone/limited'
+        Assert-Equal $rLim.Result 'limited' 'rate limited (403): noted'
+        Assert-Equal ($rLim.Until -gt (Get-Date).AddMinutes(25) -and $rLim.Until -lt (Get-Date).AddMinutes(35)) $true "rate limited: waits until GitHub's reset time"
+        $t0 = Get-Date
+        $rSlow = Get-LauncherLatestRelease -Repo 'someone/slow' -TimeoutMs 1500
+        $took = ((Get-Date) - $t0).TotalSeconds
+        Assert-Equal $rSlow.Result 'failed' 'no answer: given up'
+        Assert-Equal ($took -ge 1.2 -and $took -lt 6) $true "no answer: gives up at the time limit ($([Math]::Round($took, 1)) s)"
+        Assert-Equal $rSlow.Message 'no answer within 2 s' 'no answer: says why'
+
+        $first = $seen.Requests[0]
+        Assert-Equal $first.Line 'GET /repos/someone/newer/releases/latest HTTP/1.1' 'a plain GET of the latest release'
+        Assert-Equal (@($first.Headers | Where-Object { $_ -match '^User-Agent:' }) -join '') 'User-Agent: Home-Launcher' 'a generic User-Agent'
+        Assert-Equal @($seen.Requests | ForEach-Object { $_.Headers } | Where-Object { $_ -match '^(Authorization|Cookie):' }).Count 0 'no token or cookie sent'
+
+        $tz.BuildVersion = '1.26'; $tz.Version = '1.26'
+        $tz.GitHubRepo = 'someone/newer'
+        $cache = @{ Repos = @{ 'someone/newer' = @{ Result = 'ok'; Version = '1.27'; Url = 'u' }; 'someone/same' = @{ Result = 'ok'; Version = '1.26' }; 'someone/private' = @{ Result = 'missing' } } }
+        Assert-Equal ((Get-LauncherUpdateFor -Tool $tz -Cache $cache).Version) '1.27' 'newer: badge shown'
+        $tz.GitHubRepo = 'someone/same'
+        Assert-Equal (Get-LauncherUpdateFor -Tool $tz -Cache $cache) '' 'same version: no badge'
+        $tz.GitHubRepo = 'someone/private'
+        Assert-Equal (Get-LauncherUpdateFor -Tool $tz -Cache $cache) '' 'private: no badge'
+        $tz.GitHubRepo = 'someone/newer'; $tz.BuildVersion = '1.30'
+        Assert-Equal (Get-LauncherUpdateFor -Tool $tz -Cache $cache) '' 'this PC newer than GitHub: no badge'
+
+        Write-Host 'Once a day'
+        $dataDir = Join-Path $root 'Data'
+        $cachePath = Join-Path $dataDir 'update-check.json'
+        $logFile = Join-Path $dataDir 'launcher.log'
+        $now = Get-Date
+        $seen.Requests.Clear()
+        $round = Invoke-LauncherUpdateCheck -Repos @('someone/newer', 'someone/same', 'someone/private', 'someone/newer') -CachePath $cachePath -LogPath $logFile -Now $now
+        Assert-Equal $round.Asked 3 'first check: each repo asked once'
+        Assert-Equal $seen.Requests.Count 3 'the stand-in saw three requests'
+        $saved = Read-LauncherUpdateCache $cachePath
+        Assert-Equal "$($saved.Repos['someone/newer'].Version) $($saved.Repos['someone/private'].Result)" '1.27 missing' 'answers kept in update-check.json'
+        Assert-Equal (Test-Path -LiteralPath $logFile) $false 'nothing to log: a private repo is skipped quietly'
+        $again = Invoke-LauncherUpdateCheck -Repos @('someone/newer', 'someone/same', 'someone/private') -CachePath $cachePath -LogPath $logFile -Now $now.AddHours(23)
+        Assert-Equal "$($again.Asked) $($seen.Requests.Count)" '0 3' '23 hours later: nothing asked, the cache is used'
+        $later = Invoke-LauncherUpdateCheck -Repos @('someone/newer', 'someone/same') -CachePath $cachePath -LogPath $logFile -Now $now.AddHours(25)
+        Assert-Equal "$($later.Asked) $($seen.Requests.Count)" '2 5' 'a day later: asked again'
+
+        Write-Host 'Rate limit and no answer in a round'
+        $seen.Requests.Clear()
+        $lim = Invoke-LauncherUpdateCheck -Repos @('someone/limited', 'someone/newer-two') -CachePath $cachePath -LogPath $logFile -Now $now.AddHours(25)
+        Assert-Equal $lim.Asked 1 'rate limited: the round stops at the 403'
+        Assert-Equal ([bool](Read-LauncherUpdateCache $cachePath).LimitedUntil) $true 'the limit is remembered'
+        Assert-Equal ((Get-Content -LiteralPath $logFile -Raw) -match "GitHub's limit") $true 'rate limited: one log line'
+        $held = Invoke-LauncherUpdateCheck -Repos @('someone/newer-two') -CachePath $cachePath -LogPath $logFile -Now (Get-Date).AddMinutes(10)
+        Assert-Equal "$($held.Asked) $($seen.Requests.Count)" '0 1' 'nothing asked while the limit lasts'
+        $after = Invoke-LauncherUpdateCheck -Repos @('someone/newer-two', 'someone/slow') -CachePath $cachePath -LogPath $logFile -Now (Get-Date).AddHours(2) -TimeoutMs 1500
+        Assert-Equal $after.Asked 2 'after the reset: asked again, including the one never answered'
+        Assert-Equal $after.Cache.Repos['someone/newer-two'].Version '1.27' 'checked once the limit is over'
+        Assert-Equal $after.Cache.Repos['someone/slow'].Result 'failed' 'no answer: noted as failed (tried again tomorrow)'
+        Assert-Equal ((Get-Content -LiteralPath $logFile -Raw) -match "couldn't check someone/slow: no answer within 2 s") $true 'no answer: one log line'
+    } finally {
+        Remove-Item Env:\LAUNCHER_GITHUB_API -ErrorAction SilentlyContinue
+        $gh.Stop()
+        $null = $ghServer.EndInvoke($ghRun)
+        $ghServer.Dispose()
+    }
+
     Write-Host 'Helpers'
     Assert-Equal (ConvertTo-LauncherVersion '1.10') '1.10' 'version parse'
     Assert-Equal ((ConvertTo-LauncherVersion '1.10') -gt (ConvertTo-LauncherVersion '1.09')) $true '1.10 sorts above 1.09'
