@@ -13,7 +13,9 @@ All notable changes to this project are documented here. The format follows
   GitHub repo, and when that's newer than the version on this PC the tile (or list row) shows a small
   **v1.xx available** badge; click it to open the release page. Handy on the PCs that got the Home tools from the kit.
 - The repo comes from `GitHubRepo` or `Repo` in the app's `launcher.json` or `build.json` (`owner/repo` or a
-  GitHub link), else from its git `origin`.
+  GitHub link), else from its git `origin`. On a PC without the `.git` folders (one set up from the kit) the profile's
+  `GitHubOwner` plus the app's folder name is used, or the profile's `GitHubRepos` map (folder -> repo, `"-"` for none)
+  for a folder named differently from its repo. Private tools never get one.
 - Nothing personal is sent: a plain request with no account, token or cookie, and a User-Agent that is just the
   launcher's name. Private tools aren't checked, and private repos are skipped quietly. Each request gives up after
   15 seconds. If GitHub says there have been too many checks for now, the launcher stops and waits until GitHub's

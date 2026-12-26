@@ -283,6 +283,22 @@ try {
     Assert-Equal $tz.RepoUrl 'https://github.com/someone/Zeta-Tool' 'and a GitHub link made from it'
     $tzl = Get-LauncherTool -ProjectPath $z -ProfileEntry ('{ "GitHubRepo": "other/Zeta" }' | ConvertFrom-Json)
     Assert-Equal $tzl.GitHubRepo 'other/Zeta' 'GitHubRepo wins over Repo'
+    # A kit PC: no .git and no Repo, so the profile's GitHubOwner + folder name, or its GitHubRepos map.
+    $kitRoot = Join-Path $root 'KitHome'
+    foreach ($kf in 'newer', 'Renamed-Here', 'No-Repo-Here') {
+        New-TestFile (Join-Path $kitRoot "$kf\Source\CHANGELOG.md") "## [1.26] - 2026-11-07`n"
+        New-TestFile (Join-Path $kitRoot "$kf\Builds\$kf v1.26.exe") 'x'
+    }
+    New-TestFile (Join-Path $kitRoot 'Kept-Private\Source\build.json') '{ "Private": true }'
+    New-TestFile (Join-Path $kitRoot 'Kept-Private\Builds\Kept-Private v1.00.exe') 'x'
+    $kitProfile = '{ "PrivateLock": true, "GitHubOwner": "someone", "GitHubRepos": { "Renamed-Here": "same", "No-Repo-Here": "-" } }' | ConvertFrom-Json
+    $kitTools = @(Get-LauncherTools -LauncherProfile $kitProfile -Roots @($kitRoot) -IncludePrivate)
+    Assert-Equal ($kitTools | Where-Object Folder -eq 'newer').GitHubRepo 'someone/newer' 'no .git: GitHubOwner + folder name'
+    Assert-Equal ($kitTools | Where-Object Folder -eq 'newer').RepoUrl 'https://github.com/someone/newer' 'and a GitHub link for it'
+    Assert-Equal ($kitTools | Where-Object Folder -eq 'Renamed-Here').GitHubRepo 'someone/same' 'no .git: the GitHubRepos map wins over the folder name'
+    Assert-Equal ($kitTools | Where-Object Folder -eq 'No-Repo-Here').GitHubRepo '' '"-" in the map: no repo'
+    Assert-Equal ($kitTools | Where-Object Folder -eq 'Kept-Private').GitHubRepo '' 'private tools never get a repo from the profile'
+    Assert-Equal (@(Get-LauncherTools -LauncherProfile ('{}' | ConvertFrom-Json) -Roots @($kitRoot)) | Where-Object Folder -eq 'newer').GitHubRepo '' 'no GitHubOwner (After Hours): no repo'
     Assert-Equal ($null -ne (Get-Command Get-LauncherLatestRelease).Parameters['TimeoutMs'] -and $script:LauncherUpdateTimeoutMs -eq 15000) $true 'each request has a 15 s time limit'
 
     # Stand-in GitHub API: answers by repo name, writes down every request it gets.
@@ -353,6 +369,14 @@ try {
         Assert-Equal (Get-LauncherUpdateFor -Tool $tz -Cache $cache) '' 'private: no badge'
         $tz.GitHubRepo = 'someone/newer'; $tz.BuildVersion = '1.30'
         Assert-Equal (Get-LauncherUpdateFor -Tool $tz -Cache $cache) '' 'this PC newer than GitHub: no badge'
+
+        Write-Host 'Kit PC (no .git): owner + folder name and the override, against the stand-in'
+        $kitCache = Join-Path $root 'KitData\update-check.json'
+        $kitRepos = @($kitTools | Where-Object { $_.GitHubRepo -and -not $_.Private } | ForEach-Object { $_.GitHubRepo })
+        $kitRound = Invoke-LauncherUpdateCheck -Repos $kitRepos -CachePath $kitCache
+        Assert-Equal $kitRound.Asked 2 'two repos asked (the "-" one and the private one are not)'
+        Assert-Equal ((Get-LauncherUpdateFor -Tool ($kitTools | Where-Object Folder -eq 'newer') -Cache $kitRound.Cache).Version) '1.27' 'owner + folder name: badge v1.27'
+        Assert-Equal (Get-LauncherUpdateFor -Tool ($kitTools | Where-Object Folder -eq 'Renamed-Here') -Cache $kitRound.Cache) '' 'override to a repo at the same version: no badge'
 
         Write-Host 'Once a day'
         $dataDir = Join-Path $root 'Data'

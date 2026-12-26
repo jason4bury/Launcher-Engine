@@ -589,6 +589,12 @@ function Get-LauncherTools {
             continue
         }
         if (-not $tool -or $tool.Hidden) { continue }
+        if (-not $tool.GitHubRepo -and -not $tool.Private) {
+            # No repo named and no git folder (a kit PC): the profile's GitHubRepos map
+            # (folder -> repo or owner/repo), else GitHubOwner/<folder name>.
+            $tool.GitHubRepo = Resolve-LauncherProfileRepo -LauncherProfile $LauncherProfile -Folder $dir.Name
+            if ($tool.GitHubRepo -and -not $tool.RepoUrl) { $tool.RepoUrl = "https://github.com/$($tool.GitHubRepo)" }
+        }
         if ($UrlOverrides -and $tool.Mode -eq 'url') {
             $own = [string](Get-LauncherValue @($UrlOverrides) @($dir.Name))
             if ($own -match '^https?://') { $tool.Target = $own }
@@ -956,6 +962,24 @@ function Get-LauncherGitHubRepo {
     $t = $Text.Trim() -replace '\.git$', '' -replace '/+$', ''
     if ($t -match '^(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$') { return "$($Matches[1])/$($Matches[2])" }
     if ($t -match '^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$') { return "$($Matches[1])/$($Matches[2])" }
+    return $null
+}
+
+function Resolve-LauncherProfileRepo {
+    <# The GitHub repo the profile gives a tool folder that names none itself:
+       "GitHubRepos": { "<folder>": "<repo>" or "<owner>/<repo>" } first, else
+       "GitHubOwner"/<folder>. "-" in the map means no repo. $null when the
+       profile has neither. #>
+    param([object]$LauncherProfile, [string]$Folder)
+    $owner = [string](Get-LauncherValue @($LauncherProfile) @('GitHubOwner'))
+    $map = Get-LauncherValue @($LauncherProfile) @('GitHubRepos')
+    $mapped = if ($map) { [string](Get-LauncherValue @($map) @($Folder)) } else { '' }
+    if ($mapped -eq '-') { return $null }   # "-": this folder has no public repo, don't ask
+    if ($mapped) {
+        if ($mapped -notmatch '/' -and $owner) { $mapped = "$owner/$mapped" }
+        return (Get-LauncherGitHubRepo $mapped)
+    }
+    if ($owner -and $Folder) { return (Get-LauncherGitHubRepo "$owner/$Folder") }
     return $null
 }
 
@@ -3236,7 +3260,7 @@ $r.Asked
         )
         if ($updateAllowed) {
             $lines += @('', 'Newer versions on GitHub',
-                "    Updates: Off / On (off to start with) turns on a check for newer versions. While it's on, the launcher asks GitHub, at most once a day for each app, for the newest release of the app's GitHub repo (from its launcher.json, build.json or git link). When it's newer than the version on this PC, the tile shows a small 'v1.xx available' badge; click the badge to open the release page.",
+                "    Updates: Off / On (off to start with) turns on a check for newer versions. While it's on, the launcher asks GitHub, at most once a day for each app, for the newest release of the app's GitHub repo (from its launcher.json, build.json or git link, else the launcher's GitHub owner and the app's folder name, as on a PC set up from the kit). When it's newer than the version on this PC, the tile shows a small 'v1.xx available' badge; click the badge to open the release page.",
                 "    Only GitHub's public release list is read: no account, password or details about this PC are sent. Private repos and apps without a repo are skipped. If GitHub is slow (15 seconds) or says too many checks for now, the launcher tries again later and notes it in launcher.log, beside settings.json. The answers are kept in update-check.json in the same folder.")
         }
         # Private tools are only explained once they're unlocked, so the Help gives nothing away.
