@@ -40,7 +40,7 @@
 #Requires -Version 5.1
 
 $script:EngineName    = 'Launcher Engine'
-$script:EngineVersion = '1.19'
+$script:EngineVersion = '1.20'
 $script:EngineDate    = '2026-12-26'
 
 # ---------------------------------------------------------------------------
@@ -1431,6 +1431,7 @@ $script:LauncherDarkColours = @{
     '#FFFFFF' = '#20232B'; '#F3F4F7' = '#15171C'; '#EEF0F6' = '#2A2E38'; '#E2E5EF' = '#323745'; '#DADDE6' = '#343844'
     '#C9CDD8' = '#3E4350'; '#8A90A2' = '#8E95A6'; '#5A6072' = '#A3A9B8'; '#3A4052' = '#C3C8D3'; '#333A4D' = '#D5D9E3'
     '#1F2430' = '#E6E8EE'; '#A15C00' = '#E0A040'; '#B00020' = '#FF6B7D'
+    '#83899B' = '#3E4350'; '#6B7183' = '#8E95A6'; '#4F5566' = '#A3A9B8'   # the scrollbar handle: darker in the light look only
 }
 function Convert-LauncherColour {
     param([string]$Text)
@@ -1488,16 +1489,16 @@ function Get-LauncherScrollStyle {
                       <Thumb>
                         <Thumb.Template>
                           <ControlTemplate TargetType="Thumb">
-                            <Border x:Name="ThumbBar" Width="6" Margin="0,3" CornerRadius="4" HorizontalAlignment="Center" Background="#C9CDD8"/>
+                            <Border x:Name="ThumbBar" Width="6" Margin="0,3" CornerRadius="4" HorizontalAlignment="Center" Background="#83899B"/>
                             <ControlTemplate.Triggers>
                               <DataTrigger Binding="{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType=ScrollBar}}" Value="True">
                                 <Setter TargetName="ThumbBar" Property="Width" Value="9"/>
                               </DataTrigger>
                               <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="ThumbBar" Property="Background" Value="#8A90A2"/>
+                                <Setter TargetName="ThumbBar" Property="Background" Value="#6B7183"/>
                               </Trigger>
                               <Trigger Property="IsDragging" Value="True">
-                                <Setter TargetName="ThumbBar" Property="Background" Value="#5A6072"/>
+                                <Setter TargetName="ThumbBar" Property="Background" Value="#4F5566"/>
                               </Trigger>
                             </ControlTemplate.Triggers>
                           </ControlTemplate>
