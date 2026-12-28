@@ -40,7 +40,7 @@
 #Requires -Version 5.1
 
 $script:EngineName    = 'Launcher Engine'
-$script:EngineVersion = '1.20'
+$script:EngineVersion = '1.21'
 $script:EngineDate    = '2026-12-26'
 
 # ---------------------------------------------------------------------------
@@ -1659,6 +1659,106 @@ $(Get-LauncherScrollStyle)
     return $pressed.Value
 }
 
+function Show-LauncherHelp {
+    <# Help in pages, laid out like the other Home apps' Help: topic buttons along the
+       top, the page's title, "## " headings in the accent colour, "- " bullets and
+       "1. " steps with coloured markers. $Text starts each page with "=== Name".
+       $HeadingColour colours the headings and markers (the accent in the light look,
+       the highlight in the dark look, where the accent is too dark to read). #>
+    param(
+        [System.Windows.Window]$Owner,
+        [string]$Text,
+        [string]$Title = 'Help',
+        [string]$Accent = '#252D63',
+        [string]$AccentText = '#FFFFFF',
+        [string]$Background = '#F3F4F7',
+        [string]$HeadingColour = ''
+    )
+    if (-not $HeadingColour) { $HeadingColour = $Accent }
+    $helpXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Width="1100" Height="880" WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        FontFamily="Segoe UI" FontSize="14.5" UseLayoutRounding="True" Background="$Background" Foreground="#1F2430">
+  <Window.Resources>
+$(Get-LauncherDialogStyles -Accent $Accent -AccentText $AccentText)
+$(Get-LauncherScrollStyle)
+  </Window.Resources>
+  <DockPanel Margin="24,18,24,16">
+    <WrapPanel x:Name="HelpTabs" DockPanel.Dock="Top" Margin="0,0,0,14"/>
+    <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+      <Button x:Name="HelpClose" Content="Close" Style="{StaticResource DialogOk}" IsCancel="True" IsDefault="True"/>
+    </StackPanel>
+    <Border BorderBrush="#D8DCE5" BorderThickness="0,1,0,0" Padding="0,10,0,0">
+      <ScrollViewer x:Name="HelpScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
+        <StackPanel x:Name="HelpHost" Margin="0,0,14,0" MaxWidth="880" HorizontalAlignment="Left"/>
+      </ScrollViewer>
+    </Border>
+  </DockPanel>
+</Window>
+"@
+    $w = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader ([xml](Convert-LauncherColour $helpXaml))))
+    $w.Add_SourceInitialized({ Set-LauncherTitleBar $this })
+    $w.Title = $Title
+    if ($Owner -and $Owner.IsVisible) { $w.Owner = $Owner; $w.Icon = $Owner.Icon }
+    else { $w.WindowStartupLocation = 'CenterScreen' }
+    $brushes = New-Object Windows.Media.BrushConverter
+    $headBrush = $brushes.ConvertFromString((Convert-LauncherColour $HeadingColour))
+    $pages = [ordered]@{}
+    $name = ''
+    foreach ($line in ($Text -split "`r?`n")) {
+        if ($line -match '^=== (.+)$') { $name = $Matches[1]; $pages[$name] = New-Object System.Collections.Generic.List[string]; continue }
+        if ($name) { $pages[$name].Add($line) }
+    }
+    $state = @{ Window = $w; Pages = $pages; Host = $w.FindName('HelpHost'); Scroll = $w.FindName('HelpScroll'); Tabs = $w.FindName('HelpTabs'); Buttons = @{}; Head = $headBrush }
+    $state.Show = {
+        param($st, [string]$Page)
+        $hostPanel = $st.Host
+        $hostPanel.Children.Clear()
+        foreach ($k in $st.Buttons.Keys) {
+            $st.Buttons[$k].Style = $st.Window.FindResource($(if ($k -eq $Page) { 'DialogOk' } else { 'DialogCancel' }))
+        }
+        $titleText = New-Object Windows.Controls.TextBlock
+        $titleText.Text = $Page; $titleText.FontSize = 22; $titleText.FontWeight = 'SemiBold'; $titleText.Margin = '0,0,0,4'
+        [void]$hostPanel.Children.Add($titleText)
+        foreach ($line in $st.Pages[$Page]) {
+            if (-not $line.Trim()) { continue }
+            $tb = New-Object Windows.Controls.TextBlock
+            $tb.TextWrapping = 'Wrap'; $tb.LineHeight = 22
+            if ($line -match '^## (.+)$') {
+                $tb.Text = $Matches[1]; $tb.FontWeight = 'SemiBold'; $tb.FontSize = 16; $tb.Foreground = $st.Head; $tb.Margin = '0,16,0,6'
+                [void]$hostPanel.Children.Add($tb); continue
+            }
+            $mark = ''
+            if ($line -match '^(\d+)\. (.+)$') { $mark = "$($Matches[1])."; $line = $Matches[2] }
+            elseif ($line -match '^- (.+)$') { $mark = [string][char]0x2022; $line = $Matches[1] }
+            if ($mark) {
+                $row = New-Object Windows.Controls.DockPanel
+                $row.Margin = '6,2,0,4'
+                $m = New-Object Windows.Controls.TextBlock
+                $m.Text = $mark; $m.Width = 26; $m.Foreground = $st.Head; $m.FontWeight = 'SemiBold'; $m.LineHeight = 22
+                [Windows.Controls.DockPanel]::SetDock($m, 'Left')
+                $tb.Text = $line
+                [void]$row.Children.Add($m); [void]$row.Children.Add($tb)
+                [void]$hostPanel.Children.Add($row); continue
+            }
+            $tb.Text = $line; $tb.Margin = '0,0,0,6'
+            [void]$hostPanel.Children.Add($tb)
+        }
+        $st.Scroll.ScrollToTop()
+    }
+    foreach ($p in $pages.Keys) {
+        $b = New-Object Windows.Controls.Button
+        $b.Content = $p; $b.Margin = '0,0,8,8'; $b.Tag = @{ St = $state; Page = $p }
+        $b.Add_Click({ & $this.Tag.St.Show $this.Tag.St $this.Tag.Page })
+        $state.Buttons[$p] = $b
+        [void]$state.Tabs.Children.Add($b)
+    }
+    if ($pages.Count -gt 0) { & $state.Show $state (@($pages.Keys)[0]) }
+    $w.FindName('HelpClose').Add_Click({ [Windows.Window]::GetWindow($this).Close() })
+    $null = $w.ShowDialog()
+}
+
 function Show-LauncherPasswordDialog {
     <# A small modal password box. With -AskTwice it asks twice (for a new
        password) and insists on 6+ characters. Returns a SecureString, or
@@ -3240,42 +3340,83 @@ $r.Asked
         & $setStatus "$word from the next time the launcher starts."
     })
     $showHelp = {
-        $lines = @(
-            'Every tool in the folders below is listed under its section, as a tile or as a row in the list.',
+        # Pages: "=== Page", "## Heading", "- bullet", "1. step" (see Show-LauncherHelp).
+        $lines = New-Object System.Collections.Generic.List[string]
+        $lines.AddRange([string[]]@(
+            '=== Getting started',
+            '## What it does',
+            "$title lists every tool in the folders it looks in, as a tile or as a row in a list, with one tab for each section.",
+            '## Start a tool',
+            '1. Find its tile: click its tab, or type part of its name in the search box.',
+            '2. Double-click the tile, or press Open.',
+            '- Run as admin starts it as administrator (Windows asks first).',
+            "- A tile says when a tool has no build yet, so there's nothing to start.",
             '',
-            'Starting a tool',
-            "    Double-click a tile, or press Open. Run as admin starts it as administrator (Windows asks first). Tiles say when a tool has no build yet.",
+            '=== Finding tools',
+            '## Search',
+            "- Type in the search box (Ctrl+F) to find a tool by its name, its description or its section.",
+            $(if ($sectionTabs) { '- While you search, matches from every tab show, and each tab gives its number of matches.' } else { '- Sections that hold a match open while you search.' }),
+            '- Enter starts the only match. Esc clears the search.',
+            $(if ($sectionTabs) { '## Tabs' } else { '## Sections' }),
+            $(if ($sectionTabs) { '- Each section has a tab along the top: click one to show its tools. The launcher remembers the last tab.' } else { "- Click a section's heading to fold it away or open it again. The launcher remembers which are folded." }),
+            "- A tool's section comes from Category in its launcher.json.",
+            '## Tiles or a list',
+            '- View switches between tiles and a compact list. The launcher remembers your choice.',
             '',
-            'Finding a tool',
-            "    Type in the search box (Ctrl+F) to filter by name, description or section. $(if ($sectionTabs) { 'While you search, matches from every section show, and each tab gives its number of matches.' } else { 'Sections that hold a match open while you search.' }) Enter starts the only match; Esc clears the search.",
-            '',
-            'Sections and views',
-            $(if ($sectionTabs) { "    Each section has a tab along the top; click one to show its tools. The launcher remembers the tab. View switches between tiles and a compact list. A tool's section comes from Category in its launcher.json." } else { "    Click a section's heading to fold it away or open it again; the launcher remembers which are folded. View switches between tiles and a compact list. A tool's section comes from Category in its launcher.json." }),
-            '',
-            'On each tile or row',
-            "    Folder opens the tool's project folder; Readme, Help and GitHub open its README, guide and repo when it has them. The version and date are the newest build's.",
-            "    A web app is checked before the browser opens. If it isn't answering, the launcher says so (start its container, then Try again) instead of opening a page that can't be reached. A web app on this PC whose Docker image the launcher knows opens on the port its container uses, and a stopped container, or an app in one of your Compose folders... with no container yet, can be started from that message (Start it).",
-            '',
-            'The tools folder',
-            "    Tools folder... chooses where the launcher looks; Refresh (F5) looks again after you add or build a tool."
-        )
+            '=== On each tile',
+            '## Buttons',
+            '- Open starts the tool, and Run as admin starts it as administrator.',
+            "- Folder opens the tool's folder.",
+            '- Readme, Help and GitHub open its README, its guide and its GitHub page, when it has them.',
+            "- The version and date are the newest build's.",
+            '## Web apps',
+            "- A web app is checked before the browser opens. If it isn't answering, the launcher says so (start its container, then Try again) instead of opening a page that can't be reached.",
+            "- A web app on this PC whose Docker image the launcher knows opens on the port its container uses.",
+            '- A stopped container, or an app in one of your Compose folders... with no container yet, can be started from that message with Start it.'
+        ))
         if ($updateAllowed) {
-            $lines += @('', 'Newer versions on GitHub',
-                "    Updates: Off / On (off to start with) turns on a check for newer versions. While it's on, the launcher asks GitHub, at most once a day for each app, for the newest release of the app's GitHub repo (from its launcher.json, build.json or git link, else the launcher's GitHub owner and the app's folder name, as on a PC set up from the kit). When it's newer than the version on this PC, the tile shows a small 'v1.xx available' badge; click the badge to open the release page.",
-                "    Only GitHub's public release list is read: no account, password or details about this PC are sent. Private repos and apps without a repo are skipped. If GitHub is slow (15 seconds) or says too many checks for now, the launcher tries again later and notes it in launcher.log, beside settings.json. The answers are kept in update-check.json in the same folder.")
+            $lines.AddRange([string[]]@('',
+                '=== Updates',
+                '## Newer versions on GitHub',
+                "- Updates: Off / On (off to start with) turns on a check for newer versions.",
+                "- While it's on, the launcher asks GitHub, at most once a day for each app, for the newest release of the app's GitHub repo (from its launcher.json, build.json or git link, else the launcher's GitHub owner and the app's folder name, as on a PC set up from the kit).",
+                "- When it's newer than the version on this PC, the tile shows a small 'v1.xx available' badge. Click the badge to open the release page.",
+                '## What it sends',
+                '- Only GitHub''s public release list is read: no account, password or details about this PC are sent. Private repos and apps without a repo are skipped.',
+                '- If GitHub is slow (15 seconds) or says too many checks for now, the launcher tries again later and notes it in launcher.log, beside settings.json. The answers are kept in update-check.json in the same folder.'))
         }
         # Private tools are only explained once they're unlocked, so the Help gives nothing away.
         if ($privateLock -and $state.Unlocked) {
-            $lines += @('', 'Private tools',
-                "    Private tools show while unlocked with your password (the Unlock button or Ctrl+Shift+U). Lock, closing the launcher or $idleMinutes minutes without use hides them again. Password... (shown while unlocked) changes the password." + $(if ($vault) { ' Unlocking also opens the Private vault (Windows asks for administrator rights), and locking closes it.' } else { '' }))
+            $lines.AddRange([string[]]@('',
+                '=== Private tools',
+                '## Unlock and lock',
+                '- Private tools show while unlocked with your password (the Unlock button or Ctrl+Shift+U).',
+                "- Lock, closing the launcher or $idleMinutes minutes without use hides them again.",
+                '- Password... (shown while unlocked) changes the password.'))
+            if ($vault) { $lines.Add('- Unlocking also opens the Private vault (Windows asks for administrator rights), and locking closes it.') }
         }
-        $lines += @('', 'Look',
-            "    Look switches between Light, Dark and the same as Windows; the new look is used the next time the launcher starts.",
-            '', 'Keys',
-            "    Ctrl+F search     Enter start the only match     Esc clear     F5 refresh     F1 this help" + $(if ($privateLock -and $state.Unlocked) { '     Ctrl+Shift+U unlock or lock' } else { '' }),
-            '', 'Looking in:', "    $($state.Roots -join "`n    ")")
-        $null = Show-LauncherMessage -Owner $window -Text ($lines -join "`n") -Kind 'Information' -Heading 'Help' -Buttons @('Close') `
-            -Accent $accent -AccentText $accentText -Background $background
+        # A launcher can add its own pages with "HelpPages" in its profile: a list of
+        # lines in the same "=== Page" format.
+        $extra = @(Get-LauncherValue @($p) @('HelpPages'))
+        if ($extra.Count -gt 0 -and $extra[0]) { $lines.Add(''); foreach ($x in $extra) { $lines.Add([string]$x) } }
+        $lines.AddRange([string[]]@('',
+            '=== More',
+            '## The tools folder',
+            '- Tools folder... chooses where the launcher looks.',
+            '- Refresh (F5) looks again after you add or build a tool.',
+            '## Look',
+            '- Look switches between Light, Dark and the same as Windows. The new look is used the next time the launcher starts.',
+            '## Keys',
+            '- Ctrl+F: search',
+            '- Enter: start the only match',
+            '- Esc: clear the search',
+            '- F5: refresh',
+            '- F1: this help'))
+        if ($privateLock -and $state.Unlocked) { $lines.Add('- Ctrl+Shift+U: unlock or lock') }
+        $lines.Add('## Looking in')
+        foreach ($r in $state.Roots) { $lines.Add("- $r") }
+        Show-LauncherHelp -Owner $window -Text ($lines -join "`n") -Title "$title Help" `
+            -Accent $accent -AccentText $accentText -Background $background -HeadingColour $(if ($script:LauncherDark) { $highlight } else { $accent })
     }
     $ui.HelpButton.Add_Click($showHelp)
     # Exit closes the window the same way as the title bar's X, so the Closing

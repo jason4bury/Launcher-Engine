@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.21] - 2026-12-28
+### Changed
+- **Help in pages**, laid out like the other Home apps' Help: topic buttons along the top (Getting started, Finding tools, On each tile, Updates, Private tools once unlocked, More), a big page title, headings in the launcher's colour and bulleted or numbered lines. It's a bigger window (1100 x 880) that scrolls.
+### Added
+- `"HelpPages"` in a profile adds the launcher's own Help pages: a list of lines in the same format (`=== Page`, `## Heading`, `- bullet`, `1. step`). They go before the More page.
+
 ## [1.20] - 2026-12-26
 ### Changed
 - Easier-to-see scrollbars in the light look: the scrollbar handle is now a darker shade, so it stands out from the window behind it. The dark look is unchanged.
